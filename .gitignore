@@ -222,3 +222,6 @@ __marimo__/
 # Temp files
 *.tmp
 **/tmp/
+
+# MacOS
+**/.DS_Store

@@ -3,9 +3,32 @@
 # LLMs used: Claude Opus 5.5 (Claude Code).
 #   - Wrote the code in this file: the expected-cost planner (weighted A* over trucks, ferries and
 #     packages), the plan follower that retries failed actions and replans after a truck dies or a
-#     ferry drifts, and the cycle / RESET decisions based on a value table over the steps left.
-#   - Wrote the local test runs used to check that only legal actions are chosen and that the time
-#     limit is respected.
+#     ferry drifts, the candidate plans (different delivery orders and subsets), and the cycle / RESET
+#     decisions based on a finite-horizon value table over the steps left.
+#   - Chose and tuned the design with local test runs on problems built from the Assignment 1 maps
+#     (with its own probabilities and rewards), including an exact value-iteration solver for the
+#     smallest map that measured how close the controller gets to the optimal policy.
+#   - Checked on random problems that only legal actions are chosen and that the time limit is kept.
+
+"""Stochastic Island Logistics controller.
+
+How it works:
+  1. Planning. The stochastic world is replaced by a deterministic one where every action costs its
+     expected number of attempts (1 / success probability) plus a penalty for the chance that a truck
+     dies. A weighted A* (with macro drives along shortest roads) finds plans in that model.
+  2. Cycles. After the goal or a RESET the world is back at the initial state, so a run is a sequence
+     of cycles. From the initial state several plans are made: all packages, single packages,
+     "this package first, then the rest", a greedy order, and growing subsets. A value table
+     V0[L] (best expected reward with L steps left at the initial state) is built over these plans by
+     finite-horizon dynamic programming; it says how many deliveries to make before a RESET.
+  3. Acting. The controller follows the chosen plan. A failed action is simply repeated (nothing
+     changed). A drifted ferry sails again. A dead truck triggers replanning from the current state.
+     At every step the value of continuing is compared with RESET, using the probability of finishing
+     each delivery in the steps left.
+  4. Safety. Every returned action is checked against the legal actions of the state; if it is not
+     legal, or anything fails, RESET (always legal) is returned instead. Searches have deadlines and
+     memory caps, and the controller uses at most SAFETY of the time limit.
+"""
 
 import heapq
 import math
@@ -269,13 +292,25 @@ class _Model:
             classes.setdefault((w[p], goal[p], p in tgtset), []).append(p)
         multi = [ps for ps in classes.values() if len(ps) > 1]
         if multi:
+            multi = [tuple(PO + p for p in ps) for ps in multi]
+
             def canon(s):
-                l = list(s)
-                for ps in multi:
-                    vals = sorted([s[PO + p] for p in ps])
-                    for p, v in zip(ps, vals):
-                        l[PO + p] = v
-                return tuple(l)
+                l = None
+                for ix in multi:
+                    prev = -2
+                    for i in ix:
+                        v = s[i]
+                        if v < prev:
+                            break
+                        prev = v
+                    else:
+                        continue
+                    if l is None:
+                        l = list(s)
+                    vals = sorted([s[i] for i in ix])
+                    for i, v in zip(ix, vals):
+                        l[i] = v
+                return s if l is None else tuple(l)
         else:
             def canon(s):
                 return s
@@ -573,7 +608,7 @@ class _Model:
 
     # ------------------------------------------------------------------ plans
 
-    def plan(self, key, tgt, deadline, weights=(2.0, 1.5)):
+    def plan(self, key, tgt, deadline, weights=(2.0, 1.5), must=True):
         """Plan the delivery of tgt from key. Independent parts of the map are planned one by one."""
         n, T = self.n, self.T
         groups = {}
@@ -592,7 +627,7 @@ class _Model:
         for i, (u, ps, trucks, ferries) in enumerate(parts):
             now = time.perf_counter()
             share = (deadline - now) / (len(parts) - i)
-            res = self.robust_search(key, ps, trucks, ferries, now + share, weights)
+            res = self.robust_search(key, ps, trucks, ferries, now + share, weights, must)
             if res is None:
                 return None
             acts, c = res
@@ -604,7 +639,7 @@ class _Model:
             cost += c
         return macros, cost
 
-    def robust_search(self, key, ps, trucks, ferries, deadline, weights):
+    def robust_search(self, key, ps, trucks, ferries, deadline, weights, must=True):
         """Anytime: a quick weighted search first, then smaller weights while time is left.
         Keeps the cheapest plan. If nothing is found, greedier searches are tried."""
         best = None
@@ -619,7 +654,7 @@ class _Model:
             res = self.search(key, ps, trucks, ferries, dl, wgt, 2000000, best[1] if best else INF)
             if res is not None and (best is None or res[1] < best[1]):
                 best = res
-        if best is None:
+        if best is None and (must or perf() < deadline):
             for wgt in (5.0, 20.0):
                 now = perf()
                 dl = max(deadline, now + 0.05) if wgt == 20.0 else max(now + (deadline - now) * 0.5, now + 0.03)
@@ -635,10 +670,6 @@ class _Model:
         tids, fids, pids = self.tids, self.fids, self.pids
         cur = list(key)
         steps = []
-
-        def push(action, kind, mean, var, surv, pkg=-1, extra=None):
-            before = tuple(cur)
-            return before
 
         for a in macros:
             kind = a[0]
@@ -694,7 +725,6 @@ class _Model:
                 before = tuple(cur)
                 src = cur[FO + f]
                 cur[FO + f] = b
-                q = 1.0 / self.csail[f]
                 steps.append(_Step("SAIL{%d,%d,%d}" % (fids[f], src, b), before, tuple(cur),
                                    self.csail[f], self.vsail[f], 1.0, -1, False, (f, b)))
         return steps
@@ -751,6 +781,7 @@ class Controller:
         self.cands = []
         self.bugs = 0
         self.errors = 0
+        self.repicked = None
         try:
             self.m = _Model(game)
             self.K0 = self.m.key_of(game.initial_state)
@@ -770,8 +801,8 @@ class Controller:
 
     # ------------------------------------------------------------------ preparation
 
-    def _make_plan(self, key, tgt, deadline, weights=(2.0, 1.5)):
-        res = self.m.plan(key, tgt, deadline, weights)
+    def _make_plan(self, key, tgt, deadline, weights=(2.0, 1.5), must=False):
+        res = self.m.plan(key, tgt, deadline, weights, must)
         if res is None:
             return None
         macros, _ = res
@@ -780,13 +811,13 @@ class Controller:
             return None
         return _Plan(steps, self.m.rmean)
 
-    def _candidates(self, key, feas, t_end, full_weights):
+    def _candidates(self, key, feas, t_end, full_weights, full_share=0.4):
         """Plans from key: all of feas at the least cost, each single package, each package first and
         then the rest, and a greedy order by reward per step. The value table picks among them."""
         m = self.m
         perf = time.perf_counter
         cands = []
-        full = self._make_plan(key, feas, perf() + 0.4 * max(0.0, t_end - perf()), full_weights)
+        full = self._make_plan(key, feas, perf() + full_share * max(0.0, t_end - perf()), full_weights, True)
         if full is not None:
             cands.append(full)
         if len(feas) < 2:
@@ -811,6 +842,8 @@ class Controller:
         while left and perf() < t_end:
             best = None
             for q in left:
+                if perf() > t_end:
+                    break
                 if steps or q not in single:
                     pl = self._make_plan(cur, [q], min(t_end, perf() + 0.2))
                 else:
@@ -826,8 +859,6 @@ class Controller:
             steps = steps + best[2].steps
             cur = steps[-1].after
             left.remove(best[1])
-            if len(steps) and left:
-                pass
             cands.append(_Plan(steps, m.rmean))
         return cands, single
 
@@ -836,10 +867,10 @@ class Controller:
         K0 = self.K0
         feas = m.feasible(K0)
         perf = time.perf_counter
-        t_end = perf() + min(10.0, 0.3 * SAFETY * self.limit)
+        t_end = perf() + min(20.0, 0.35 * SAFETY * self.limit)
         cands = []
         if feas:
-            cands, single = self._candidates(K0, feas, t_end, (2.0, 1.5, 1.2, 1.0))
+            cands, single = self._candidates(K0, feas, t_end, (2.0, 1.3, 1.1), 0.5)
             ranked = sorted(single, key=lambda p: -self._rate(single[p]))
             # greedy growth of a delivered set, by reward per step of a cycle
             if ranked and len(feas) > 2:
@@ -1009,6 +1040,24 @@ class Controller:
             if self.plan is None:
                 return "RESET"
 
+        # near the end of the run: if this plan will likely not finish, pick again what to deliver
+        if self.plan is not self.repicked and key != self.K0:
+            pl = self.plan
+            mu = pl.m[-1] - pl.m[self.pi]
+            var = pl.v[-1] - pl.v[self.pi]
+            pfin = _phi((L + 0.5 - mu) / math.sqrt(var)) if var > 1e-12 else (1.0 if mu <= L else 0.0)
+            if pfin < 0.8:
+                feas = m.feasible(key)
+                if feas:
+                    alt = self._pick(key, L, feas)
+                    if alt is not None:
+                        v_old, _ = self._eval(pl, self.pi, L)
+                        v_new, _ = self._eval(alt, 0, L)
+                        if v_new > v_old + 1e-6:
+                            self.plan = alt
+                            self.pi = 0
+                self.repicked = self.plan
+
         _, k = self._eval(self.plan, self.pi, L)
         if k == 0:
             self.plan = None
@@ -1064,12 +1113,17 @@ class Controller:
             ub += self._V(L - lb - RESET_STEPS)
         if ub <= self._V(L - RESET_STEPS):
             return
+        self.plan = self._pick(key, L, feas)
+        self.pi = 0
+
+    def _pick(self, key, L, feas):
+        """The best candidate plan from key for L steps left (candidates are cached per key)."""
         ck = (key, tuple(feas))
         if ck in self.cache:
             cands = self.cache[ck]
         else:
             if self._left() < 0.5:
-                return
+                return None
             budget = max(0.0, min(1.5, 0.2 * self._left()))
             cands, _ = self._candidates(key, feas, time.perf_counter() + budget, (2.0, 1.5))
             self.cache[ck] = cands
@@ -1078,5 +1132,4 @@ class Controller:
             v, k = self._eval(c, 0, L)
             if k > 0 and v > best:
                 best, bp = v, c
-        self.plan = bp
-        self.pi = 0
+        return bp

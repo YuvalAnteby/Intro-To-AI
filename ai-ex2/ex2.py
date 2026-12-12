@@ -1,15 +1,1135 @@
+# Use of AI
+#
+# LLMs used: Claude Opus 5.5 (Claude Code).
+#   - Wrote the code in this file: the expected-cost planner (weighted A* over trucks, ferries and
+#     packages), the plan follower that retries failed actions and replans after a truck dies or a
+#     ferry drifts, the candidate plans (different delivery orders and subsets), and the cycle / RESET
+#     decisions based on a finite-horizon value table over the steps left.
+#   - Chose and tuned the design with local test runs on problems built from the Assignment 1 maps
+#     (with its own probabilities and rewards), including an exact value-iteration solver for the
+#     smallest map that measured how close the controller gets to the optimal policy.
+#   - Checked on random problems that only legal actions are chosen and that the time limit is kept.
 
-class Controller:
-    """Stochastic Island Logistics controller. See the assignment PDF for the rules."""
+"""Stochastic Island Logistics controller.
+
+How it works:
+  1. Planning. The stochastic world is replaced by a deterministic one where every action costs its
+     expected number of attempts (1 / success probability) plus a penalty for the chance that a truck
+     dies. A weighted A* (with macro drives along shortest roads) finds plans in that model.
+  2. Cycles. After the goal or a RESET the world is back at the initial state, so a run is a sequence
+     of cycles. From the initial state several plans are made: all packages, single packages,
+     "this package first, then the rest", a greedy order, and growing subsets. A value table
+     V0[L] (best expected reward with L steps left at the initial state) is built over these plans by
+     finite-horizon dynamic programming; it says how many deliveries to make before a RESET.
+  3. Acting. The controller follows the chosen plan. A failed action is simply repeated (nothing
+     changed). A drifted ferry sails again. A dead truck triggers replanning from the current state.
+     At every step the value of continuing is compared with RESET, using the probability of finishing
+     each delivery in the steps left.
+  4. Safety. Every returned action is checked against the legal actions of the state; if it is not
+     legal, or anything fails, RESET (always legal) is returned instead. Searches have deadlines and
+     memory caps, and the controller uses at most SAFETY of the time limit.
+"""
+
+import heapq
+import math
+import time
+from collections import deque
+
+id = ["212152896"]
+
+INF = float("inf")
+
+KAPPA = 4.0         # extra plan cost (in steps) per expected truck death
+BETA = 0.35         # how much of the movement of the other packages the heuristic adds
+PSI = 0.5           # value kept from a delivery that a truck death would have stopped
+SAFETY = 0.45       # share of the time limit this controller allows itself
+RESET_STEPS = 5
+MAX_NODES = 250000    # nodes one search may store (memory)
+
+
+def _phi(z):
+    return 0.5 * (1.0 + math.erf(z * 0.7071067811865476))
+
+
+# ---------------------------------------------------------------------------------------- model
+
+class _Model:
+    """Everything static about the problem, and the deterministic expected-cost planner."""
 
     def __init__(self, game):
-        """game: the read-only problem information and the getters of the run.
-        Precompute what you need here."""
+        n = int(game.locations)
+        self.n = n
+        self.tids = sorted(game.truck_capacity)
+        self.fids = sorted(game.ferry_ports)
+        self.pids = sorted(game.package_weight)
+        T, F, P = len(self.tids), len(self.fids), len(self.pids)
+        self.T, self.F, self.P = T, F, P
+        self.FO, self.PO = T, T + F                     # offsets inside a world key
+        self.tix = {t: i for i, t in enumerate(self.tids)}
+        self.fix = {f: i for i, f in enumerate(self.fids)}
+        self.pix = {p: i for i, p in enumerate(self.pids)}
+        self.cap = [game.truck_capacity[t] for t in self.tids]
+        self.w = [game.package_weight[p] for p in self.pids]
+        self.goal = [int(game.package_goal[p]) for p in self.pids]
+        self.rmean = []
+        for p in self.pids:
+            r = tuple(game.package_rewards[p])
+            self.rmean.append(float(sum(r)) / len(r) if r else 0.0)
+        self.G = float(game.goal_reward)
+        self.fports = [tuple(sorted(game.ferry_ports[f])) for f in self.fids]
+        self.fcap = [int(game.ferry_capacity[f]) for f in self.fids]
+
+        adj = []
+        for l in range(n):
+            adj.append(sorted(int(v) for v in game.neighbors.get(l, ())))
+        self.adj = adj
+
+        # road distances and next hops
+        rd = [[INF] * n for _ in range(n)]
+        toward = []
+        for b in range(n):
+            dist = rd[b]
+            hop = [-1] * n
+            dist[b] = 0
+            dq = deque([b])
+            while dq:
+                u = dq.popleft()
+                for v in adj[u]:
+                    if dist[v] == INF:
+                        dist[v] = dist[u] + 1
+                        hop[v] = u
+                        dq.append(v)
+            toward.append(hop)
+        self.rd = rd                                     # symmetric
+        self.toward = toward                             # toward[b][a]: next location from a to b
+
+        comp = [-1] * n
+        c = 0
+        for l in range(n):
+            if comp[l] < 0:
+                for v in range(n):
+                    if rd[l][v] < INF:
+                        comp[v] = c
+                c += 1
+        self.comp = comp
+
+        # components of roads + ferries, for splitting the planning
+        parent = list(range(n))
+
+        def find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        for a in range(n):
+            for b in adj[a]:
+                parent[find(a)] = find(b)
+        for ports in self.fports:
+            for q in ports[1:]:
+                parent[find(ports[0])] = find(q)
+        self.ucomp = [find(l) for l in range(n)]
+
+        # costs
+        self.cact, self.cdrive, self.mact, self.vact, self.mdrive, self.vdrive, self.sdrive = [], [], [], [], [], [], []
+        for t in self.tids:
+            s = float(game.truck_success_prob[t])
+            d = float(game.truck_death_prob[t])
+            if s > 0:
+                self.cact.append(1.0 / s)
+                self.mact.append(1.0 / s)
+                self.vact.append((1.0 - s) / (s * s))
+            else:
+                self.cact.append(INF)
+                self.mact.append(INF)
+                self.vact.append(0.0)
+            pi = d + (1.0 - d) * s
+            ok = (1.0 - d) * s
+            if ok > 0:
+                self.mdrive.append(1.0 / pi)
+                self.vdrive.append((1.0 - pi) / (pi * pi))
+                self.sdrive.append(ok / pi)
+                self.cdrive.append(1.0 / pi + KAPPA * d / pi)
+            else:
+                self.mdrive.append(INF)
+                self.vdrive.append(0.0)
+                self.sdrive.append(0.0)
+                self.cdrive.append(INF)
+        self.csail, self.vsail = [], []
+        for f in self.fids:
+            q = float(game.ferry_success_prob[f])
+            self.csail.append(1.0 / q if q > 0 else INF)
+            self.vsail.append((1.0 - q) / (q * q) if q > 0 else 0.0)
+
+        # per truck travel costs over roads and ferries (lower bounds that ignore ferry positions)
+        self.DT = []
+        memo = {}
+        for i in range(T):
+            k = (self.cdrive[i], self.cact[i])
+            if k not in memo:
+                memo[k] = self._travel(self.cdrive[i], self.cdrive[i], self.cact[i])
+            self.DT.append(memo[k])
+
+        deg3 = {l for l in range(n) if len(adj[l]) >= 3}
+        ports = set()
+        for ps in self.fports:
+            ports.update(ps)
+        self.relay = frozenset(deg3 | ports)
+
+    def _travel(self, cd, cb, ca):
+        n = self.n
+        edges = [[] for _ in range(n)]
+        if cd < INF:
+            for a in range(n):
+                for b in self.adj[a]:
+                    edges[a].append((b, cd))
+        if cb < INF and ca < INF:
+            for f, ports in enumerate(self.fports):
+                cs = self.csail[f]
+                if cs == INF:
+                    continue
+                c = cb + cs + ca
+                for a in ports:
+                    for b in ports:
+                        if a != b:
+                            edges[a].append((b, c))
+        D = []
+        for src in range(n):
+            dist = [INF] * n
+            dist[src] = 0.0
+            pq = [(0.0, src)]
+            while pq:
+                d0, u = heapq.heappop(pq)
+                if d0 > dist[u]:
+                    continue
+                for v, c in edges[u]:
+                    nd = d0 + c
+                    if nd < dist[v]:
+                        dist[v] = nd
+                        heapq.heappush(pq, (nd, v))
+            D.append(dist)
+        return D
+
+    # ------------------------------------------------------------------ keys
+
+    def key_of(self, state):
+        n, fix, tix, pix = self.n, self.fix, self.tix, self.pix
+        trucks_t, ferries_t, packages_t, _ = state
+        tl, alive = [], []
+        for _, loc, _, al in trucks_t:
+            if loc[0] == "at":
+                tl.append(int(loc[1]))
+            else:
+                tl.append(n + fix[loc[1]])
+            alive.append(bool(al))
+        fp = [int(port) for _, port, _ in ferries_t]
+        pl = [-1] * self.P
+        for pid, loc in packages_t:
+            if loc[0] == "at":
+                pl[pix[pid]] = int(loc[1])
+            else:
+                pl[pix[pid]] = n + tix[loc[1]]
+        return tuple(tl) + tuple(fp) + tuple(pl) + tuple(alive)
+
+    def pos(self, key, t):
+        c = key[t]
+        return c if c < self.n else key[self.FO + c - self.n]
+
+    def feasible(self, key):
+        """Undelivered packages that some live truck can still bring to their destination."""
+        n, T, PO = self.n, self.T, self.PO
+        alive = key[T + self.F + self.P:]
+        out = []
+        for p in range(self.P):
+            c = key[PO + p]
+            if c < 0:
+                continue
+            g = self.goal[p]
+            ok = False
+            if c >= n and alive[c - n]:
+                t = c - n
+                ok = self.DT[t][self.pos(key, t)][g] < INF and self.cact[t] < INF
+            else:
+                x = c if c < n else key[c - n]
+                for t in range(T):
+                    if alive[t] and self.cap[t] >= self.w[p] and self.cact[t] < INF:
+                        D = self.DT[t]
+                        if D[self.pos(key, t)][x] + D[x][g] < INF:
+                            ok = True
+                            break
+            if ok:
+                out.append(p)
+        return out
+
+    # ------------------------------------------------------------------ search
+
+    def search(self, key, tgt, act_trucks, act_ferries, deadline, weight, max_exp, ub=INF):
+        """Weighted A* on the deterministic expected-cost model. Returns (macro actions, cost) or None.
+        Nodes whose cost reaches ub are dropped (ub is the cost of a plan found before)."""
+        n, T, F, P = self.n, self.T, self.F, self.P
+        FO, PO = 1 + T, 1 + T + F
+        cap, w, goal = self.cap, self.w, self.goal
+        cact, cdrive, csail = self.cact, self.cdrive, self.csail
+        rd, comp, DT, relay = self.rd, self.comp, self.DT, self.relay
+        fports, fcap = self.fports, self.fcap
+        alive = key[T + F + P:]
+        start = (-1,) + key[:T + F + P]
+        live = tuple(t for t in act_trucks if alive[t] and cact[t] < INF)
+        act_ferries = tuple(f for f in act_ferries if csail[f] < INF)
+        tgt = tuple(tgt)
+        tgtset = frozenset(tgt)
+        carriers = {}
+        hl = {}
+        for p in tgt:
+            cs = [t for t in live if cap[t] >= w[p]]
+            carriers[p] = cs
+            hl[p] = 2.0 * min(cact[t] for t in cs) if cs else INF
+        beta = BETA
+
+        # identical packages (same weight, destination, and both targets or not) are interchangeable
+        classes = {}
+        for p in range(P):
+            classes.setdefault((w[p], goal[p], p in tgtset), []).append(p)
+        multi = [ps for ps in classes.values() if len(ps) > 1]
+        if multi:
+            multi = [tuple(PO + p for p in ps) for ps in multi]
+
+            def canon(s):
+                l = None
+                for ix in multi:
+                    prev = -2
+                    for i in ix:
+                        v = s[i]
+                        if v < prev:
+                            break
+                        prev = v
+                    else:
+                        continue
+                    if l is None:
+                        l = list(s)
+                    vals = sorted([s[i] for i in ix])
+                    for i, v in zip(ix, vals):
+                        l[i] = v
+                return s if l is None else tuple(l)
+        else:
+            def canon(s):
+                return s
+        # of identical ferries docked at the same port, only the cheapest to sail moves or takes a truck
+        fclass = {}
+        for f in act_ferries:
+            fclass.setdefault((fports[f], fcap[f]), []).append(f)
+        better = {f: [] for f in act_ferries}
+        for fs in fclass.values():
+            for f in fs:
+                better[f] = [g for g in fs if (csail[g], g) < (csail[f], f)]
+
+        def h(s):
+            hand = 0.0
+            mx = 0.0
+            sm = 0.0
+            for p in tgt:
+                c = s[PO + p]
+                if c < 0:
+                    continue
+                g = goal[p]
+                if c >= n and alive[c - n]:
+                    t = c - n
+                    tl = s[1 + t]
+                    pos = tl if tl < n else s[FO + tl - n]
+                    best = DT[t][pos][g]
+                    hand += cact[t]
+                else:
+                    x = c if c < n else s[1 + c - n]
+                    best = INF
+                    for t in carriers[p]:
+                        tl = s[1 + t]
+                        pos = tl if tl < n else s[FO + tl - n]
+                        D = DT[t]
+                        v = D[pos][x] + D[x][g]
+                        if v < best:
+                            best = v
+                    hand += hl[p]
+                if best == INF:
+                    return INF, INF
+                sm += best
+                if best > mx:
+                    mx = best
+            return hand + mx + beta * (sm - mx), hand + mx
+
+        def expand(s):
+            focus = s[0]
+            loads = [0] * T
+            lying = {}
+            indead = {}
+            carried = [[] for _ in range(T)]
+            for p in range(P):
+                c = s[PO + p]
+                if c < 0:
+                    continue
+                if c < n:
+                    if p in tgtset:
+                        if c in lying:
+                            lying[c].append(p)
+                        else:
+                            lying[c] = [p]
+                else:
+                    t = c - n
+                    loads[t] += w[p]
+                    if alive[t]:
+                        carried[t].append(p)
+                    elif p in tgtset:
+                        x = s[1 + t]
+                        if x in indead:
+                            indead[x].append(p)
+                        else:
+                            indead[x] = [p]
+            # a live truck standing at the destination of a package it carries unloads it now
+            for t in live:
+                l = s[1 + t]
+                if l < n:
+                    for p in carried[t]:
+                        if goal[p] == l:
+                            ns = list(s)
+                            ns[0] = -1
+                            ns[PO + p] = -1
+                            return [(("U", p, t), tuple(ns), cact[t])]
+            occ = [0] * F
+            for t in range(T):
+                c = s[1 + t]
+                if c >= n:
+                    occ[c - n] += 1
+            room_at = {}
+            for f in act_ferries:
+                if occ[f] < fcap[f]:
+                    port = s[FO + f]
+                    if port in room_at:
+                        room_at[port].append(f)
+                    else:
+                        room_at[port] = [f]
+            out = []
+            if focus >= 0:
+                movers = (focus >> 1,)
+                after_drive = (focus & 1) == 0
+            else:
+                movers = live
+                after_drive = False
+            for t in movers:
+                c = s[1 + t]
+                if c >= n:
+                    if focus < 0:
+                        f = c - n
+                        ns = list(s)
+                        ns[1 + t] = s[FO + f]
+                        out.append((("E", t, f), tuple(ns), cact[t]))
+                    continue
+                l = c
+                room = cap[t] - loads[t]
+                lf = (t << 1) | 1
+                for p in lying.get(l, ()):
+                    if w[p] <= room:
+                        ns = list(s)
+                        ns[0] = lf
+                        ns[PO + p] = n + t
+                        out.append((("L", p, t), tuple(ns), cact[t]))
+                for p in indead.get(l, ()):
+                    if w[p] <= room:
+                        d = s[PO + p] - n
+                        ns = list(s)
+                        ns[0] = lf
+                        ns[PO + p] = n + t
+                        out.append((("R", p, d, t), tuple(ns), cact[t]))
+                mine = carried[t]
+                carrying_tgt = False
+                for p in mine:
+                    if p in tgtset:
+                        carrying_tgt = True
+                        break
+                if carrying_tgt and l in relay:
+                    for p in mine:
+                        if p in tgtset:
+                            ns = list(s)
+                            ns[0] = -1
+                            ns[PO + p] = l
+                            out.append((("U", p, t), tuple(ns), cact[t]))
+                for f in room_at.get(l, ()):
+                    skip = False
+                    for g in better[f]:
+                        if s[FO + g] == l and occ[g] == occ[f]:
+                            skip = True
+                            break
+                    if skip:
+                        continue
+                    ns = list(s)
+                    ns[0] = -1
+                    ns[1 + t] = n + f
+                    out.append((("B", t, f), tuple(ns), cdrive[t]))
+                if after_drive:
+                    continue
+                dests = set(room_at)
+                for x, ps in lying.items():
+                    for p in ps:
+                        if w[p] <= room:
+                            dests.add(x)
+                            break
+                for x, ps in indead.items():
+                    for p in ps:
+                        if w[p] <= room:
+                            dests.add(x)
+                            break
+                for p in mine:
+                    dests.add(goal[p])
+                if carrying_tgt:
+                    dests |= relay
+                dests.discard(l)
+                rdl = rd[l]
+                cdt = cdrive[t]
+                df = t << 1
+                for x in dests:
+                    dd = rdl[x]
+                    if dd == INF:
+                        continue
+                    ns = list(s)
+                    ns[0] = df
+                    ns[1 + t] = x
+                    out.append((("D", t, x), tuple(ns), dd * cdt))
+            if focus < 0 and act_ferries:
+                comps = set()
+                for t in live:
+                    c = s[1 + t]
+                    if c < n:
+                        comps.add(comp[c])
+                for f in act_ferries:
+                    a = s[FO + f]
+                    if occ[f] == 0:
+                        skip = False
+                        for g in better[f]:
+                            if s[FO + g] == a and occ[g] == 0:
+                                skip = True
+                                break
+                        if skip:
+                            continue
+                    for b in fports[f]:
+                        if b == a:
+                            continue
+                        if occ[f] == 0 and comp[b] not in comps:
+                            continue
+                        ns = list(s)
+                        ns[FO + f] = b
+                        out.append((("S", f, b), tuple(ns), csail[f]))
+            return out
+
+        h0, _ = h(start)
+        if h0 == INF:
+            return None
+        cnt = 0
+        heap = [(weight * h0, 0.0, 0, start)]
+        c0 = canon(start)
+        gbest = {c0: 0.0}
+        par = {start: None}
+        hcache = {c0: (h0, 0.0)}
+        closed = set()
+        exp = 0
+        perf = time.perf_counter
+        while heap:
+            _, ng, _, s = heapq.heappop(heap)
+            cs = canon(s)
+            if cs in closed:
+                continue
+            g = -ng
+            done = True
+            for p in tgt:
+                if s[PO + p] >= 0:
+                    done = False
+                    break
+            if done:
+                acts = []
+                x = s
+                while par[x] is not None:
+                    prev, a = par[x]
+                    acts.append(a)
+                    x = prev
+                acts.reverse()
+                return acts, g
+            closed.add(cs)
+            exp += 1
+            if (exp & 127) == 0 and (perf() > deadline or exp > max_exp or len(gbest) > MAX_NODES):
+                return None
+            for a, ns, c in expand(s):
+                g2 = g + c
+                if g2 >= ub:
+                    continue
+                cn = canon(ns)
+                if cn in closed:
+                    continue
+                old = gbest.get(cn)
+                if old is not None and old <= g2 + 1e-9:
+                    continue
+                hh = hcache.get(cn)
+                if hh is None:
+                    hh = h(ns)
+                    hcache[cn] = hh
+                hv, hlow = hh
+                if hv == INF or g2 + hlow >= ub:
+                    continue
+                gbest[cn] = g2
+                par[ns] = (s, a)
+                cnt += 1
+                heapq.heappush(heap, (g2 + weight * hv, -g2, cnt, ns))
+        return None
+
+    def lower_bound(self, key, tgt):
+        """A rough lower bound of the expected steps to deliver tgt (no sharing between packages)."""
+        n, T, F, P = self.n, self.T, self.F, self.P
+        alive = key[T + F + P:]
+        mx = 0.0
+        hand = 0.0
+        for p in tgt:
+            c = key[T + F + p]
+            if c < 0:
+                continue
+            g = self.goal[p]
+            if c >= n and alive[c - n]:
+                t = c - n
+                best = self.DT[t][self.pos(key, t)][g]
+                hand += self.mact[t]
+            else:
+                x = c if c < n else key[c - n]
+                best = INF
+                m = INF
+                for t in range(T):
+                    if alive[t] and self.cap[t] >= self.w[p]:
+                        D = self.DT[t]
+                        v = D[self.pos(key, t)][x] + D[x][g]
+                        best = min(best, v)
+                        m = min(m, self.mact[t])
+                hand += 2 * m
+            mx = max(mx, best)
+        return hand + mx
+
+    # ------------------------------------------------------------------ plans
+
+    def plan(self, key, tgt, deadline, weights=(2.0, 1.5), must=True):
+        """Plan the delivery of tgt from key. Independent parts of the map are planned one by one."""
+        n, T = self.n, self.T
+        groups = {}
+        for p in tgt:
+            c = key[T + self.F + p]
+            x = c if c < n else self.pos(key, c - n)
+            groups.setdefault(self.ucomp[x], []).append(p)
+        parts = []
+        for u, ps in groups.items():
+            trucks = [t for t in range(T) if self.ucomp[self.pos(key, t)] == u]
+            ferries = [f for f in range(self.F) if self.ucomp[key[self.FO + f]] == u]
+            parts.append((u, ps, trucks, ferries))
+        macros = []
+        cost = 0.0
+        summary = []
+        for i, (u, ps, trucks, ferries) in enumerate(parts):
+            now = time.perf_counter()
+            share = (deadline - now) / (len(parts) - i)
+            res = self.robust_search(key, ps, trucks, ferries, now + share, weights, must)
+            if res is None:
+                return None
+            acts, c = res
+            reward = sum(self.rmean[p] for p in ps)
+            summary.append((reward / max(c, 1e-9), acts, c))
+        summary.sort(key=lambda x: -x[0])
+        for _, acts, c in summary:
+            macros.extend(acts)
+            cost += c
+        return macros, cost
+
+    def robust_search(self, key, ps, trucks, ferries, deadline, weights, must=True):
+        """Anytime: a quick weighted search first, then smaller weights while time is left.
+        Keeps the cheapest plan. If nothing is found, greedier searches are tried."""
+        best = None
+        perf = time.perf_counter
+        n = len(weights)
+        for i, wgt in enumerate(weights):
+            now = perf()
+            left = deadline - now
+            if left <= 0:
+                break
+            dl = now + (left * 0.4 if i == 0 and n > 1 else left / max(1, n - i))
+            res = self.search(key, ps, trucks, ferries, dl, wgt, 2000000, best[1] if best else INF)
+            if res is not None and (best is None or res[1] < best[1]):
+                best = res
+        if best is None and (must or perf() < deadline):
+            for wgt in (5.0, 20.0):
+                now = perf()
+                dl = max(deadline, now + 0.05) if wgt == 20.0 else max(now + (deadline - now) * 0.5, now + 0.03)
+                best = self.search(key, ps, trucks, ferries, dl, wgt, 2000000)
+                if best is not None:
+                    break
+        return best
+
+    def expand(self, key, macros, K0):
+        """Turn macro actions into engine actions with their predicted keys and statistics."""
+        n, T, F, P = self.n, self.T, self.F, self.P
+        FO, PO = T, T + F
+        tids, fids, pids = self.tids, self.fids, self.pids
+        cur = list(key)
+        steps = []
+
+        for a in macros:
+            kind = a[0]
+            if kind == "D":
+                _, t, x = a
+                v = cur[t]
+                while v != x:
+                    u = self.toward[x][v]
+                    before = tuple(cur)
+                    cur[t] = u
+                    steps.append(_Step("DRIVE{%d,%d,%d}" % (tids[t], v, u), before, tuple(cur),
+                                       self.mdrive[t], self.vdrive[t], self.sdrive[t], -1, False, None))
+                    v = u
+            elif kind == "L" or kind == "R":
+                if kind == "L":
+                    _, p, t = a
+                    act = "LOAD{%d,%d}" % (pids[p], tids[t])
+                else:
+                    _, p, d, t = a
+                    act = "RESCUE{%d,%d,%d}" % (pids[p], tids[d], tids[t])
+                before = tuple(cur)
+                cur[PO + p] = n + t
+                steps.append(_Step(act, before, tuple(cur), self.mact[t], self.vact[t], 1.0, -1, False, None))
+            elif kind == "U":
+                _, p, t = a
+                before = tuple(cur)
+                here = cur[t]
+                act = "UNLOAD{%d,%d}" % (pids[p], tids[t])
+                if here == self.goal[p]:
+                    cur[PO + p] = -1
+                    if all(cur[PO + q] < 0 for q in range(P)):
+                        steps.append(_Step(act, before, K0, self.mact[t], self.vact[t], 1.0, p, True, None))
+                        cur = list(K0)
+                        break
+                    steps.append(_Step(act, before, tuple(cur), self.mact[t], self.vact[t], 1.0, p, False, None))
+                else:
+                    cur[PO + p] = here
+                    steps.append(_Step(act, before, tuple(cur), self.mact[t], self.vact[t], 1.0, -1, False, None))
+            elif kind == "B":
+                _, t, f = a
+                before = tuple(cur)
+                cur[t] = n + f
+                steps.append(_Step("BOARD{%d,%d}" % (tids[t], fids[f]), before, tuple(cur),
+                                   self.mdrive[t], self.vdrive[t], self.sdrive[t], -1, False, None))
+            elif kind == "E":
+                _, t, f = a
+                before = tuple(cur)
+                cur[t] = cur[FO + f]
+                steps.append(_Step("DISEMBARK{%d,%d}" % (tids[t], fids[f]), before, tuple(cur),
+                                   self.mact[t], self.vact[t], 1.0, -1, False, None))
+            elif kind == "S":
+                _, f, b = a
+                before = tuple(cur)
+                src = cur[FO + f]
+                cur[FO + f] = b
+                steps.append(_Step("SAIL{%d,%d,%d}" % (fids[f], src, b), before, tuple(cur),
+                                   self.csail[f], self.vsail[f], 1.0, -1, False, (f, b)))
+        return steps
+
+
+class _Step:
+    __slots__ = ("action", "before", "after", "mean", "var", "surv", "pkg", "goal", "sail")
+
+    def __init__(self, action, before, after, mean, var, surv, pkg, goal, sail):
+        self.action = action
+        self.before = before
+        self.after = after
+        self.mean = mean
+        self.var = var
+        self.surv = surv
+        self.pkg = pkg
+        self.goal = goal
+        self.sail = sail
+
+
+class _Plan:
+    """A list of steps with prefix sums of their expected durations, variances and survival."""
+
+    def __init__(self, steps, rmean):
+        self.steps = steps
+        m = [0.0]
+        v = [0.0]
+        ls = [0.0]
+        dels = []
+        for i, st in enumerate(steps):
+            m.append(m[-1] + st.mean)
+            v.append(v[-1] + st.var)
+            ls.append(ls[-1] + (math.log(st.surv) if st.surv > 0 else -50.0))
+            if st.pkg >= 0:
+                dels.append((i, rmean[st.pkg], st.goal))
+        self.m, self.v, self.ls, self.dels = m, v, ls, dels
+        self.full = bool(dels) and dels[-1][2]
+
+
+# ---------------------------------------------------------------------------------------- controller
+
+class Controller:
+    def __init__(self, game):
+        self._t0 = time.perf_counter()
         self.game = game
+        self.H = int(game.horizon)
+        self.limit = 0.5 * self.H + 20.0
+        self.m = None
+        self.plan = None
+        self.pi = 0
+        self.last = None
+        self.cache = {}
+        self.V0 = [0.0] * (self.H + 2)
+        self.cands = []
+        self.bugs = 0
+        self.errors = 0
+        self.repicked = None
+        try:
+            self.m = _Model(game)
+            self.K0 = self.m.key_of(game.initial_state)
+            self._prepare()
+        except Exception:
+            self.errors += 1000
+            self.m = None
+
+    # ------------------------------------------------------------------ time
+
+    def _left(self):
+        return SAFETY * self.limit - (time.perf_counter() - self._t0)
+
+    def _search_deadline(self, cap):
+        left = self._left()
+        return time.perf_counter() + max(0.0, min(cap, 0.25 * left))
+
+    # ------------------------------------------------------------------ preparation
+
+    def _make_plan(self, key, tgt, deadline, weights=(2.0, 1.5), must=False):
+        res = self.m.plan(key, tgt, deadline, weights, must)
+        if res is None:
+            return None
+        macros, _ = res
+        steps = self.m.expand(key, macros, self.K0)
+        if not steps:
+            return None
+        return _Plan(steps, self.m.rmean)
+
+    def _candidates(self, key, feas, t_end, full_weights, full_share=0.4):
+        """Plans from key: all of feas at the least cost, each single package, each package first and
+        then the rest, and a greedy order by reward per step. The value table picks among them."""
+        m = self.m
+        perf = time.perf_counter
+        cands = []
+        full = self._make_plan(key, feas, perf() + full_share * max(0.0, t_end - perf()), full_weights, True)
+        if full is not None:
+            cands.append(full)
+        if len(feas) < 2:
+            return cands, {}
+        single = {}
+        for p in feas:
+            if perf() > t_end:
+                break
+            pl = self._make_plan(key, [p], min(t_end, perf() + 0.3))
+            if pl is not None:
+                cands.append(pl)
+                single[p] = pl
+        ranked = sorted(single, key=lambda p: -self._rate(single[p]))
+        for p in ranked:
+            if perf() > t_end:
+                break
+            rest = [q for q in feas if q != p]
+            p2 = self._make_plan(single[p].steps[-1].after, rest, min(t_end, perf() + 0.5))
+            if p2 is not None:
+                cands.append(_Plan(single[p].steps + p2.steps, m.rmean))
+        steps, cur, left = [], key, list(feas)
+        while left and perf() < t_end:
+            best = None
+            for q in left:
+                if perf() > t_end:
+                    break
+                if steps or q not in single:
+                    pl = self._make_plan(cur, [q], min(t_end, perf() + 0.2))
+                else:
+                    pl = single[q]
+                if pl is None:
+                    continue
+                sv = math.exp(pl.ls[-1])
+                score = m.rmean[q] * (sv + PSI * (1.0 - sv)) / max(pl.m[-1], 1e-9)
+                if best is None or score > best[0]:
+                    best = (score, q, pl)
+            if best is None:
+                break
+            steps = steps + best[2].steps
+            cur = steps[-1].after
+            left.remove(best[1])
+            cands.append(_Plan(steps, m.rmean))
+        return cands, single
+
+    def _prepare(self):
+        m = self.m
+        K0 = self.K0
+        feas = m.feasible(K0)
+        perf = time.perf_counter
+        t_end = perf() + min(20.0, 0.35 * SAFETY * self.limit)
+        cands = []
+        if feas:
+            cands, single = self._candidates(K0, feas, t_end, (2.0, 1.3, 1.1), 0.5)
+            ranked = sorted(single, key=lambda p: -self._rate(single[p]))
+            # greedy growth of a delivered set, by reward per step of a cycle
+            if ranked and len(feas) > 2:
+                S = [ranked[0]]
+                while len(S) < len(feas) - 1 and perf() < t_end:
+                    best = None
+                    order = [p for p in ranked if p not in S][:4]
+                    for q in order:
+                        if perf() > t_end:
+                            break
+                        pl = self._make_plan(K0, S + [q], min(t_end, perf() + 0.5))
+                        if pl is None:
+                            continue
+                        r = self._rate(pl)
+                        if best is None or r > best[0]:
+                            best = (r, q, pl)
+                    if best is None:
+                        break
+                    S.append(best[1])
+                    cands.append(best[2])
+        self.cands = cands
+        self._compute_V0()
+
+    def _rate(self, pl):
+        r = sum(x[1] for x in pl.dels)
+        t = pl.m[-1]
+        if pl.full:
+            r += self.m.G
+        else:
+            t += RESET_STEPS
+        return r / max(t, 1e-9)
+
+    def _compute_V0(self):
+        V0 = self.V0
+        for L in range(1, self.H + 1):
+            best = 0.0
+            for c in self.cands:
+                v, _ = self._eval(c, 0, L)
+                if v > best:
+                    best = v
+            V0[L] = best
+
+    def _V(self, x):
+        if x <= 0:
+            return 0.0
+        V0 = self.V0
+        i = int(x)
+        if i >= self.H:
+            return V0[self.H]
+        f = x - i
+        return V0[i] * (1.0 - f) + V0[i + 1] * f
+
+    def _eval(self, pl, i, L):
+        """Value of following plan pl from step i with L steps left, stopping after the best number
+        of deliveries (then RESET, or the goal if the plan reaches it). Returns (value, deliveries)."""
+        best = self._V(L - RESET_STEPS)
+        bestk = 0
+        acc = 0.0
+        k = 0
+        m0, v0, l0 = pl.m[i], pl.v[i], pl.ls[i]
+        G = self.m.G
+        for j, r, isgoal in pl.dels:
+            if j < i:
+                continue
+            k += 1
+            mu = pl.m[j + 1] - m0
+            var = pl.v[j + 1] - v0
+            if var > 1e-12:
+                pf = _phi((L + 0.5 - mu) / math.sqrt(var))
+            else:
+                pf = 1.0 if mu <= L + 1e-9 else 0.0
+            sv = math.exp(pl.ls[j + 1] - l0)
+            wt = sv + PSI * (1.0 - sv)
+            acc += r * pf * wt
+            if isgoal:
+                val = acc + G * pf * wt + self._V(L - mu)
+            else:
+                val = acc + self._V(L - mu - RESET_STEPS)
+            if val > best + 1e-9:
+                best = val
+                bestk = k
+        return best, bestk
+
+    # ------------------------------------------------------------------ acting
 
     def choose_next_action(self, state):
-        """Return one legal action string, for example "DRIVE{10,1,2}" or "RESET".
+        try:
+            legal = self._legal(state)
+        except Exception:
+            return "RESET"
+        try:
+            a = self._choose(state)
+        except Exception:
+            self.errors += 1
+            a = None
+            self.plan = None
+            self.last = None
+        if a in legal:
+            return a
+        self.bugs += 1
+        self.plan = None
+        self.last = None
+        return "RESET"
 
-        state = (trucks_t, ferries_t, packages_t, total_packages_remaining)
-        """
-        raise NotImplementedError
+    def _legal(self, state):
+        game = self.game
+        trucks_t, ferries_t, packages_t, _ = state
+        trucks = {t: (loc, load, alive) for t, loc, load, alive in trucks_t}
+        actions = {"RESET"}
+        for f, port, _ in ferries_t:
+            for q in game.ferry_ports[f]:
+                if q != port:
+                    actions.add("SAIL{%d,%d,%d}" % (f, port, q))
+        for t, (loc, load, alive) in trucks.items():
+            if not alive:
+                continue
+            kind, where = loc
+            if kind == "on":
+                actions.add("DISEMBARK{%d,%d}" % (t, where))
+                continue
+            room = game.truck_capacity[t] - load
+            for near in game.neighbors[where]:
+                actions.add("DRIVE{%d,%d,%d}" % (t, where, near))
+            for f, port, aboard in ferries_t:
+                if port == where and aboard < game.ferry_capacity[f]:
+                    actions.add("BOARD{%d,%d}" % (t, f))
+            for p, (kind_p, place) in packages_t:
+                fits = game.package_weight[p] <= room
+                if kind_p == "in" and place == t:
+                    actions.add("UNLOAD{%d,%d}" % (p, t))
+                elif kind_p == "at" and place == where and fits:
+                    actions.add("LOAD{%d,%d}" % (p, t))
+                elif (kind_p == "in" and fits and trucks[place][0] == ("at", where)
+                      and not trucks[place][2]):
+                    actions.add("RESCUE{%d,%d,%d}" % (p, place, t))
+        return actions
+
+    def _choose(self, state):
+        if self.m is None:
+            return "RESET"
+        m = self.m
+        L = self.game.get_steps_left()
+        key = m.key_of(state)
+
+        # where are we in the plan?
+        if self.plan is not None and self.last is not None:
+            st = self.plan.steps[self.last]
+            if key == st.after:
+                self.pi = self.last + 1
+            elif key == st.before:
+                self.pi = self.last
+            elif not self._patch_drift(key, st):
+                self.plan = None
+        self.last = None
+
+        if key == self.K0 and (self.plan is None or self.pi == 0 or self.pi >= len(self.plan.steps)):
+            self._start_cycle(L)
+
+        if self.plan is not None and self.pi >= len(self.plan.steps):
+            finished_partial = not self.plan.full
+            self.plan = None
+            if finished_partial and key != self.K0 and self._V(L - RESET_STEPS) > 0:
+                return "RESET"
+
+        if self.plan is None:
+            self._replan(key, L)
+            if self.plan is None:
+                return "RESET"
+
+        # near the end of the run: if this plan will likely not finish, pick again what to deliver
+        if self.plan is not self.repicked and key != self.K0:
+            pl = self.plan
+            mu = pl.m[-1] - pl.m[self.pi]
+            var = pl.v[-1] - pl.v[self.pi]
+            pfin = _phi((L + 0.5 - mu) / math.sqrt(var)) if var > 1e-12 else (1.0 if mu <= L else 0.0)
+            if pfin < 0.8:
+                feas = m.feasible(key)
+                if feas:
+                    alt = self._pick(key, L, feas)
+                    if alt is not None:
+                        v_old, _ = self._eval(pl, self.pi, L)
+                        v_new, _ = self._eval(alt, 0, L)
+                        if v_new > v_old + 1e-6:
+                            self.plan = alt
+                            self.pi = 0
+                self.repicked = self.plan
+
+        _, k = self._eval(self.plan, self.pi, L)
+        if k == 0:
+            self.plan = None
+            return "RESET"
+        st = self.plan.steps[self.pi]
+        self.last = self.pi
+        return st.action
+
+    def _start_cycle(self, L):
+        best, bp = -1.0, None
+        for c in self.cands:
+            v, k = self._eval(c, 0, L)
+            if k > 0 and v > best:
+                best, bp = v, c
+        self.plan = bp
+        self.pi = 0
+
+    def _patch_drift(self, key, st):
+        """A ferry drifted while sailing: sail again from where it is now, keep the rest of the plan."""
+        if st.sail is None:
+            return False
+        f, b = st.sail
+        idx = self.m.FO + f
+        before = st.before
+        if len(key) != len(before):
+            return False
+        for i in range(len(key)):
+            if i != idx and key[i] != before[i]:
+                return False
+        src = key[idx]
+        if src == b:
+            return False
+        new = _Step("SAIL{%d,%d,%d}" % (self.m.fids[f], src, b), key, st.after,
+                    st.mean, st.var, st.surv, st.pkg, st.goal, st.sail)
+        self.plan = _Plan([new] + self.plan.steps[self.last + 1:], self.m.rmean)
+        self.pi = 0
+        return True
+
+    def _replan(self, key, L):
+        m = self.m
+        self.plan = None
+        self.pi = 0
+        feas = m.feasible(key)
+        if not feas:
+            return
+        # skip the search when even a perfect continuation cannot beat a reset
+        allp = all(key[m.PO + p] < 0 or p in feas for p in range(m.P))
+        ub = sum(m.rmean[p] for p in feas) + (m.G if allp else 0.0)
+        lb = m.lower_bound(key, feas)
+        if allp:
+            ub += self._V(L - lb)
+        else:
+            ub += self._V(L - lb - RESET_STEPS)
+        if ub <= self._V(L - RESET_STEPS):
+            return
+        self.plan = self._pick(key, L, feas)
+        self.pi = 0
+
+    def _pick(self, key, L, feas):
+        """The best candidate plan from key for L steps left (candidates are cached per key)."""
+        ck = (key, tuple(feas))
+        if ck in self.cache:
+            cands = self.cache[ck]
+        else:
+            if self._left() < 0.5:
+                return None
+            budget = max(0.0, min(1.5, 0.2 * self._left()))
+            cands, _ = self._candidates(key, feas, time.perf_counter() + budget, (2.0, 1.5))
+            self.cache[ck] = cands
+        best, bp = -1.0, None
+        for c in cands:
+            v, k = self._eval(c, 0, L)
+            if k > 0 and v > best:
+                best, bp = v, c
+        return bp

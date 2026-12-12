@@ -15,16 +15,19 @@
 How it works:
   1. Planning. The stochastic world is replaced by a deterministic one where every action costs its
      expected number of attempts (1 / success probability) plus a penalty for the chance that a truck
-     dies. A weighted A* (with macro drives along shortest roads) finds plans in that model.
+     dies. A weighted A* (with macro drives along shortest roads) finds plans in that model. A ferry
+     with 3 or more ports and a low success probability is steered by aiming at a third port, because a
+     failed sail lands on a random other port.
   2. Cycles. After the goal or a RESET the world is back at the initial state, so a run is a sequence
      of cycles. From the initial state several plans are made: all packages, single packages,
-     "this package first, then the rest", a greedy order, and growing subsets. A value table
+     "this package first, then the rest", a greedy order by reward per step, a greedy order by the
+     fewest steps, and growing subsets. A value table
      V0[L] (best expected reward with L steps left at the initial state) is built over these plans by
      finite-horizon dynamic programming; it says how many deliveries to make before a RESET.
   3. Acting. The controller follows the chosen plan. A failed action is simply repeated (nothing
      changed). A drifted ferry sails again. A dead truck triggers replanning from the current state.
      At every step the value of continuing is compared with RESET, using the probability of finishing
-     each delivery in the steps left.
+     each delivery in the steps left. After the goal is reached, the next cycle is chosen again.
   4. Safety. Every returned action is checked against the legal actions of the state; if it is not
      legal, or anything fails, RESET (always legal) is returned instead. Searches have deadlines and
      memory caps, and the controller uses at most SAFETY of the time limit.
@@ -155,20 +158,34 @@ class _Model:
                 self.vdrive.append(0.0)
                 self.sdrive.append(0.0)
                 self.cdrive.append(INF)
-        self.csail, self.vsail = [], []
-        for f in self.fids:
+        # A failed SAIL{f,a,c} leaves the ferry at a uniform port of P_f - {c}. With 3 or more ports, aiming at
+        # a third port c reaches the wanted port b w.p. (1-q)/(|P_f|-1), which beats q when q < 1/|P_f|.
+        self.csail, self.vsail, self.aim = [], [], []
+        for i, f in enumerate(self.fids):
             q = float(game.ferry_success_prob[f])
-            self.csail.append(1.0 / q if q > 0 else INF)
-            self.vsail.append((1.0 - q) / (q * q) if q > 0 else 0.0)
+            k = len(self.fports[i])
+            aim = k >= 3 and (1.0 - q) / (k - 1) > q
+            qe = (1.0 - q) / (k - 1) if aim else q
+            self.aim.append(aim)
+            self.csail.append(1.0 / qe if qe > 0 else INF)
+            self.vsail.append((1.0 - qe) / (qe * qe) if qe > 0 else 0.0)
 
         # per truck travel costs over roads and ferries (lower bounds that ignore ferry positions)
-        self.DT = []
+        self.DT, self.DT0, self.dtk, self.dtk0 = [], [], [], []
         memo = {}
         for i in range(T):
             k = (self.cdrive[i], self.cact[i])
             if k not in memo:
                 memo[k] = self._travel(self.cdrive[i], self.cdrive[i], self.cact[i])
             self.DT.append(memo[k])
+            self.dtk.append(k)
+            # without the death penalty, for lower bounds on the expected number of steps
+            k0 = ("m", self.mdrive[i], self.mact[i])
+            if k0 not in memo:
+                memo[k0] = self._travel(self.mdrive[i], self.mdrive[i], self.mact[i])
+            self.DT0.append(memo[k0])
+            self.dtk0.append(k0)
+        self._rows = {}
 
         deg3 = {l for l in range(n) if len(adj[l]) >= 3}
         ports = set()
@@ -210,6 +227,39 @@ class _Model:
             D.append(dist)
         return D
 
+    def sail_action(self, f, a, b):
+        """The engine action that best moves ferry f from port a to port b (see self.aim)."""
+        if self.aim[f]:
+            for c in self.fports[f]:
+                if c != a and c != b:
+                    return "SAIL{%d,%d,%d}" % (self.fids[f], a, c)
+        return "SAIL{%d,%d,%d}" % (self.fids[f], a, b)
+
+    def row(self, t, tl, fport, zero=False):
+        """Travel costs of truck t from where it is: tl is its key code, fport the port of its ferry if it is
+        aboard. A truck aboard ferry f at port a either disembarks there or sails to another port b first
+        (it does not have to board again)."""
+        D = self.DT0[t] if zero else self.DT[t]
+        if tl < self.n:
+            return D[tl]
+        f = tl - self.n
+        k = (self.dtk0[t] if zero else self.dtk[t], f, fport)
+        r = self._rows.get(k)
+        if r is None:
+            ca = self.mact[t] if zero else self.cact[t]
+            r = [ca + x for x in D[fport]]
+            cs = self.csail[f]
+            if cs < INF:
+                for b in self.fports[f]:
+                    if b != fport:
+                        Db = D[b]
+                        for x in range(self.n):
+                            v = cs + ca + Db[x]
+                            if v < r[x]:
+                                r[x] = v
+            self._rows[k] = r
+        return r
+
     # ------------------------------------------------------------------ keys
 
     def key_of(self, state):
@@ -235,6 +285,10 @@ class _Model:
         c = key[t]
         return c if c < self.n else key[self.FO + c - self.n]
 
+    def trow(self, key, t, zero=False):
+        c = key[t]
+        return self.row(t, c, key[self.FO + c - self.n] if c >= self.n else -1, zero)
+
     def feasible(self, key):
         """Undelivered packages that some live truck can still bring to their destination."""
         n, T, PO = self.n, self.T, self.PO
@@ -246,15 +300,19 @@ class _Model:
                 continue
             g = self.goal[p]
             ok = False
+            x = -1
             if c >= n and alive[c - n]:
                 t = c - n
-                ok = self.DT[t][self.pos(key, t)][g] < INF and self.cact[t] < INF
+                if self.cact[t] < INF:
+                    ok = self.trow(key, t)[g] < INF
+                    if not ok and key[t] < n:
+                        x = key[t]          # it may still unload here for another truck to take on
             else:
                 x = c if c < n else key[c - n]
+            if not ok and x >= 0:
                 for t in range(T):
-                    if alive[t] and self.cap[t] >= self.w[p] and self.cact[t] < INF:
-                        D = self.DT[t]
-                        if D[self.pos(key, t)][x] + D[x][g] < INF:
+                    if alive[t] and self.cap[t] >= self.w[p] and self.cact[t] < INF and t != c - n:
+                        if self.trow(key, t)[x] + self.DT[t][x][g] < INF:
                             ok = True
                             break
             if ok:
@@ -272,6 +330,7 @@ class _Model:
         cact, cdrive, csail = self.cact, self.cdrive, self.csail
         rd, comp, DT, relay = self.rd, self.comp, self.DT, self.relay
         fports, fcap = self.fports, self.fcap
+        row = self.row
         alive = key[T + F + P:]
         start = (-1,) + key[:T + F + P]
         live = tuple(t for t in act_trucks if alive[t] and cact[t] < INF)
@@ -290,6 +349,12 @@ class _Model:
         classes = {}
         for p in range(P):
             classes.setdefault((w[p], goal[p], p in tgtset), []).append(p)
+        # forced unloads go in an order that renaming packages inside a class does not change:
+        # targets first, then by class
+        uorder = [0] * P
+        for i, ((_, _, is_t), ps) in enumerate(sorted(classes.items())):
+            for p in ps:
+                uorder[p] = (0 if is_t else 1, i)
         multi = [ps for ps in classes.values() if len(ps) > 1]
         if multi:
             multi = [tuple(PO + p for p in ps) for ps in multi]
@@ -324,8 +389,12 @@ class _Model:
                 better[f] = [g for g in fs if (csail[g], g) < (csail[f], f)]
 
         def h(s):
+            # two values: the search is guided by the first; the second (hlow) prunes against the best plan so far.
+            # hlow uses the exact travel rows of trucks aboard a ferry; the guide charges such a truck as if it
+            # stood at the ferry's port, which steers the weighted search better on the maps tried.
             hand = 0.0
             mx = 0.0
+            mxg = 0.0
             sm = 0.0
             for p in tgt:
                 c = s[PO + p]
@@ -335,26 +404,48 @@ class _Model:
                 if c >= n and alive[c - n]:
                     t = c - n
                     tl = s[1 + t]
-                    pos = tl if tl < n else s[FO + tl - n]
-                    best = DT[t][pos][g]
+                    if tl < n:
+                        best = gb = DT[t][tl][g]
+                    else:
+                        fp = s[FO + tl - n]
+                        best = row(t, tl, fp)[g]
+                        gb = DT[t][fp][g]
                     hand += cact[t]
+                    if best == INF and tl < n:
+                        # a truck that cannot drive may unload here for another truck
+                        for t2 in carriers[p]:
+                            if t2 != t:
+                                tl2 = s[1 + t2]
+                                v = row(t2, tl2, s[FO + tl2 - n] if tl2 >= n else -1)[tl] + DT[t2][tl][g]
+                                if v < best:
+                                    best = v
                 else:
                     x = c if c < n else s[1 + c - n]
-                    best = INF
+                    best = gb = INF
                     for t in carriers[p]:
                         tl = s[1 + t]
-                        pos = tl if tl < n else s[FO + tl - n]
                         D = DT[t]
-                        v = D[pos][x] + D[x][g]
+                        if tl < n:
+                            v = vg = D[tl][x] + D[x][g]
+                        else:
+                            fp = s[FO + tl - n]
+                            v = row(t, tl, fp)[x] + D[x][g]
+                            vg = D[fp][x] + D[x][g]
                         if v < best:
                             best = v
+                        if vg < gb:
+                            gb = vg
                     hand += hl[p]
                 if best == INF:
                     return INF, INF
-                sm += best
+                if gb == INF:
+                    gb = best
+                sm += gb
+                if gb > mxg:
+                    mxg = gb
                 if best > mx:
                     mx = best
-            return hand + mx + beta * (sm - mx), hand + mx
+            return hand + mxg + beta * (sm - mxg), hand + mx
 
         def expand(s):
             focus = s[0]
@@ -387,12 +478,15 @@ class _Model:
             for t in live:
                 l = s[1 + t]
                 if l < n:
+                    pick = -1
                     for p in carried[t]:
-                        if goal[p] == l:
-                            ns = list(s)
-                            ns[0] = -1
-                            ns[PO + p] = -1
-                            return [(("U", p, t), tuple(ns), cact[t])]
+                        if goal[p] == l and (pick < 0 or uorder[p] < uorder[pick]):
+                            pick = p
+                    if pick >= 0:
+                        ns = list(s)
+                        ns[0] = -1
+                        ns[PO + pick] = -1
+                        return [(("U", pick, t), tuple(ns), cact[t])]
             occ = [0] * F
             for t in range(T):
                 c = s[1 + t]
@@ -444,7 +538,7 @@ class _Model:
                     if p in tgtset:
                         carrying_tgt = True
                         break
-                if carrying_tgt and l in relay:
+                if carrying_tgt and (l in relay or cdrive[t] == INF):
                     for p in mine:
                         if p in tgtset:
                             ns = list(s)
@@ -529,8 +623,15 @@ class _Model:
         hcache = {c0: (h0, 0.0)}
         closed = set()
         exp = 0
+        pops = 0
+        cap2 = 3 * MAX_NODES
         perf = time.perf_counter
         while heap:
+            # limits, checked every 128 pops (a pop of an already closed node counts too)
+            pops += 1
+            if (pops & 127) == 0 and (perf() > deadline or exp > max_exp or len(gbest) > MAX_NODES
+                                      or len(heap) > cap2 or len(par) > cap2 or len(hcache) > cap2):
+                return None
             _, ng, _, s = heapq.heappop(heap)
             cs = canon(s)
             if cs in closed:
@@ -552,8 +653,6 @@ class _Model:
                 return acts, g
             closed.add(cs)
             exp += 1
-            if (exp & 127) == 0 and (perf() > deadline or exp > max_exp or len(gbest) > MAX_NODES):
-                return None
             for a, ns, c in expand(s):
                 g2 = g + c
                 if g2 >= ub:
@@ -578,33 +677,42 @@ class _Model:
         return None
 
     def lower_bound(self, key, tgt):
-        """A rough lower bound of the expected steps to deliver tgt (no sharing between packages)."""
+        """Lower bounds of the expected steps (no death penalty, no sharing between packages): to deliver all
+        of tgt, and to deliver the cheapest single package of tgt. Returns (all, single)."""
         n, T, F, P = self.n, self.T, self.F, self.P
         alive = key[T + F + P:]
         mx = 0.0
         hand = 0.0
+        single = INF
         for p in tgt:
             c = key[T + F + p]
             if c < 0:
                 continue
             g = self.goal[p]
+            x = -1
             if c >= n and alive[c - n]:
                 t = c - n
-                best = self.DT[t][self.pos(key, t)][g]
-                hand += self.mact[t]
+                best = self.trow(key, t, True)[g]
+                hp = self.mact[t]
+                if best == INF and key[t] < n:
+                    x = key[t]
             else:
                 x = c if c < n else key[c - n]
                 best = INF
                 m = INF
                 for t in range(T):
                     if alive[t] and self.cap[t] >= self.w[p]:
-                        D = self.DT[t]
-                        v = D[self.pos(key, t)][x] + D[x][g]
-                        best = min(best, v)
                         m = min(m, self.mact[t])
-                hand += 2 * m
+                hp = 2 * m
+            if x >= 0:
+                for t in range(T):
+                    if alive[t] and self.cap[t] >= self.w[p] and t != c - n:
+                        v = self.trow(key, t, True)[x] + self.DT0[t][x][g]
+                        best = min(best, v)
+            hand += hp
             mx = max(mx, best)
-        return hand + mx
+            single = min(single, hp + best)
+        return hand + mx, single
 
     # ------------------------------------------------------------------ plans
 
@@ -651,7 +759,7 @@ class _Model:
             if left <= 0:
                 break
             dl = now + (left * 0.4 if i == 0 and n > 1 else left / max(1, n - i))
-            res = self.search(key, ps, trucks, ferries, dl, wgt, 2000000, best[1] if best else INF)
+            res = self.search(key, ps, trucks, ferries, dl, wgt, 2000000, best[1] - 1e-6 if best else INF)
             if res is not None and (best is None or res[1] < best[1]):
                 best = res
         if best is None and (must or perf() < deadline):
@@ -725,7 +833,7 @@ class _Model:
                 before = tuple(cur)
                 src = cur[FO + f]
                 cur[FO + f] = b
-                steps.append(_Step("SAIL{%d,%d,%d}" % (fids[f], src, b), before, tuple(cur),
+                steps.append(_Step(self.sail_action(f, src, b), before, tuple(cur),
                                    self.csail[f], self.vsail[f], 1.0, -1, False, (f, b)))
         return steps
 
@@ -813,7 +921,8 @@ class Controller:
 
     def _candidates(self, key, feas, t_end, full_weights, full_share=0.4):
         """Plans from key: all of feas at the least cost, each single package, each package first and
-        then the rest, and a greedy order by reward per step. The value table picks among them."""
+        then the rest, a greedy order by reward per step, and a greedy order by the fewest steps.
+        The value table picks among them."""
         m = self.m
         perf = time.perf_counter
         cands = []
@@ -838,28 +947,36 @@ class Controller:
             p2 = self._make_plan(single[p].steps[-1].after, rest, min(t_end, perf() + 0.5))
             if p2 is not None:
                 cands.append(_Plan(single[p].steps + p2.steps, m.rmean))
-        steps, cur, left = [], key, list(feas)
-        while left and perf() < t_end:
-            best = None
-            for q in left:
-                if perf() > t_end:
+        seen = set()
+        for by_rate in (True, False):
+            steps, cur, left, order = [], key, list(feas), ()
+            while left and perf() < t_end:
+                best = None
+                for q in left:
+                    if perf() > t_end:
+                        break
+                    if steps or q not in single:
+                        pl = self._make_plan(cur, [q], min(t_end, perf() + 0.2))
+                    else:
+                        pl = single[q]
+                    if pl is None:
+                        continue
+                    if by_rate:
+                        sv = math.exp(pl.ls[-1])
+                        score = m.rmean[q] * (sv + PSI * (1.0 - sv)) / max(pl.m[-1], 1e-9)
+                    else:
+                        score = -pl.m[-1]
+                    if best is None or score > best[0]:
+                        best = (score, q, pl)
+                if best is None:
                     break
-                if steps or q not in single:
-                    pl = self._make_plan(cur, [q], min(t_end, perf() + 0.2))
-                else:
-                    pl = single[q]
-                if pl is None:
-                    continue
-                sv = math.exp(pl.ls[-1])
-                score = m.rmean[q] * (sv + PSI * (1.0 - sv)) / max(pl.m[-1], 1e-9)
-                if best is None or score > best[0]:
-                    best = (score, q, pl)
-            if best is None:
-                break
-            steps = steps + best[2].steps
-            cur = steps[-1].after
-            left.remove(best[1])
-            cands.append(_Plan(steps, m.rmean))
+                steps = steps + best[2].steps
+                cur = steps[-1].after
+                left.remove(best[1])
+                order = order + (best[1],)
+                if order not in seen:
+                    seen.add(order)
+                    cands.append(_Plan(steps, m.rmean))
         return cands, single
 
     def _prepare(self):
@@ -867,7 +984,7 @@ class Controller:
         K0 = self.K0
         feas = m.feasible(K0)
         perf = time.perf_counter
-        t_end = perf() + min(20.0, 0.35 * SAFETY * self.limit)
+        t_end = self._t0 + min(20.0, 0.35 * SAFETY * self.limit)
         cands = []
         if feas:
             cands, single = self._candidates(K0, feas, t_end, (2.0, 1.3, 1.1), 0.5)
@@ -911,7 +1028,8 @@ class Controller:
                 v, _ = self._eval(c, 0, L)
                 if v > best:
                     best = v
-            V0[L] = best
+            # anything that can be done with L-1 steps can be done with L (rewards are >= 0)
+            V0[L] = max(best, V0[L - 1])
 
     def _V(self, x):
         if x <= 0:
@@ -946,7 +1064,8 @@ class Controller:
             wt = sv + PSI * (1.0 - sv)
             acc += r * pf * wt
             if isgoal:
-                val = acc + G * pf * wt + self._V(L - mu)
+                acc += G * pf * wt
+                val = acc + self._V(L - mu)
             else:
                 val = acc + self._V(L - mu - RESET_STEPS)
             if val > best + 1e-9:
@@ -1016,18 +1135,23 @@ class Controller:
         key = m.key_of(state)
 
         # where are we in the plan?
+        goal_done = False
         if self.plan is not None and self.last is not None:
             st = self.plan.steps[self.last]
             if key == st.after:
                 self.pi = self.last + 1
+                goal_done = st.goal
             elif key == st.before:
                 self.pi = self.last
             elif not self._patch_drift(key, st):
                 self.plan = None
         self.last = None
 
-        if key == self.K0 and (self.plan is None or self.pi == 0 or self.pi >= len(self.plan.steps)):
-            self._start_cycle(L)
+        if key == self.K0 and (self.plan is None or self.pi == 0 or self.pi >= len(self.plan.steps) or goal_done):
+            keep = None
+            if goal_done and self.pi < len(self.plan.steps):
+                keep = (self.plan, self.pi)       # the rest of this plan starts at K0 too
+            self._start_cycle(L, keep)
 
         if self.plan is not None and self.pi >= len(self.plan.steps):
             finished_partial = not self.plan.full
@@ -1066,14 +1190,18 @@ class Controller:
         self.last = self.pi
         return st.action
 
-    def _start_cycle(self, L):
-        best, bp = -1.0, None
+    def _start_cycle(self, L, keep=None):
+        best, bp, bi = -1.0, None, 0
+        if keep is not None:
+            v, k = self._eval(keep[0], keep[1], L)
+            if k > 0:
+                best, bp, bi = v, keep[0], keep[1]
         for c in self.cands:
             v, k = self._eval(c, 0, L)
             if k > 0 and v > best:
-                best, bp = v, c
+                best, bp, bi = v, c, 0
         self.plan = bp
-        self.pi = 0
+        self.pi = bi
 
     def _patch_drift(self, key, st):
         """A ferry drifted while sailing: sail again from where it is now, keep the rest of the plan."""
@@ -1090,7 +1218,7 @@ class Controller:
         src = key[idx]
         if src == b:
             return False
-        new = _Step("SAIL{%d,%d,%d}" % (self.m.fids[f], src, b), key, st.after,
+        new = _Step(self.m.sail_action(f, src, b), key, st.after,
                     st.mean, st.var, st.surv, st.pkg, st.goal, st.sail)
         self.plan = _Plan([new] + self.plan.steps[self.last + 1:], self.m.rmean)
         self.pi = 0
@@ -1103,14 +1231,15 @@ class Controller:
         feas = m.feasible(key)
         if not feas:
             return
-        # skip the search when even a perfect continuation cannot beat a reset
+        # skip the search when no delivery from here can beat a reset now: every option delivers some of feas
+        # and then resets (taking at least the cheapest single-package bound), or delivers all of them and
+        # reaches the goal (taking at least the bound for all of them)
         allp = all(key[m.PO + p] < 0 or p in feas for p in range(m.P))
-        ub = sum(m.rmean[p] for p in feas) + (m.G if allp else 0.0)
-        lb = m.lower_bound(key, feas)
+        lb_all, lb_one = m.lower_bound(key, feas)
+        cont = self._V(L - lb_one - RESET_STEPS)
         if allp:
-            ub += self._V(L - lb)
-        else:
-            ub += self._V(L - lb - RESET_STEPS)
+            cont = max(cont, m.G + self._V(L - lb_all))
+        ub = sum(m.rmean[p] for p in feas) + cont
         if ub <= self._V(L - RESET_STEPS):
             return
         self.plan = self._pick(key, L, feas)

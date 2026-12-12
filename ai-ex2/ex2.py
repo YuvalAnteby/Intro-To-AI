@@ -185,6 +185,7 @@ class _Model:
                 memo[k0] = self._travel(self.mdrive[i], self.mdrive[i], self.mact[i])
             self.DT0.append(memo[k0])
             self.dtk0.append(k0)
+        self._memo = memo
         self._rows = {}
 
         deg3 = {l for l in range(n) if len(adj[l]) >= 3}
@@ -235,18 +236,35 @@ class _Model:
                     return "SAIL{%d,%d,%d}" % (self.fids[f], a, c)
         return "SAIL{%d,%d,%d}" % (self.fids[f], a, b)
 
+    def dmin(self, trucks, zero=False):
+        """Travel costs over roads and ferries in which every move costs the least it costs any of the given
+        trucks. A package that changes trucks on the way pays at least this (lower bounds for mixed trucks)."""
+        dr = [self.mdrive[t] if zero else self.cdrive[t] for t in trucks]
+        ac = [self.mact[t] if zero else self.cact[t] for t in trucks]
+        cd = min(dr) if dr else INF
+        ca = min(ac) if ac else INF
+        k = ("min", cd, ca)
+        D = self._memo.get(k)
+        if D is None:
+            D = self._travel(cd, cd, ca)
+            self._memo[k] = D
+        return k, D
+
     def row(self, t, tl, fport, zero=False):
         """Travel costs of truck t from where it is: tl is its key code, fport the port of its ferry if it is
         aboard. A truck aboard ferry f at port a either disembarks there or sails to another port b first
         (it does not have to board again)."""
-        D = self.DT0[t] if zero else self.DT[t]
         if tl < self.n:
-            return D[tl]
-        f = tl - self.n
-        k = (self.dtk0[t] if zero else self.dtk[t], f, fport)
+            return (self.DT0[t] if zero else self.DT[t])[tl]
+        if zero:
+            return self.arow(self.dtk0[t], self.DT0[t], self.mact[t], tl - self.n, fport)
+        return self.arow(self.dtk[t], self.DT[t], self.cact[t], tl - self.n, fport)
+
+    def arow(self, dk, D, ca, f, fport):
+        """Row of a truck aboard ferry f at fport whose disembark costs ca, with travel matrix D (key dk)."""
+        k = (dk, ca, f, fport)
         r = self._rows.get(k)
         if r is None:
-            ca = self.mact[t] if zero else self.cact[t]
             r = [ca + x for x in D[fport]]
             cs = self.csail[f]
             if cs < INF:
@@ -349,12 +367,10 @@ class _Model:
         classes = {}
         for p in range(P):
             classes.setdefault((w[p], goal[p], p in tgtset), []).append(p)
-        # forced unloads go in an order that renaming packages inside a class does not change:
-        # targets first, then by class
-        uorder = [0] * P
-        for i, ((_, _, is_t), ps) in enumerate(sorted(classes.items())):
-            for p in ps:
-                uorder[p] = (0 if is_t else 1, i)
+        # forced unloads: targets first, then the higher mean reward (the order matters only when the horizon
+        # cuts the plan short; all of a truck's packages for a place are unloaded in one forced chain)
+        rmean = self.rmean
+        uorder = [(0 if p in tgtset else 1, -rmean[p], p) for p in range(P)]
         multi = [ps for ps in classes.values() if len(ps) > 1]
         if multi:
             multi = [tuple(PO + p for p in ps) for ps in multi]
@@ -388,10 +404,15 @@ class _Model:
             for f in fs:
                 better[f] = [g for g in fs if (csail[g], g) < (csail[f], f)]
 
+        # hlow charges every move of a package at the least any live truck pays for it (Dm), so it stays a
+        # lower bound when packages change trucks on the way (trucks may differ in s and d)
+        dmk, Dm = self.dmin(live)
+        arow = self.arow
+
         def h(s):
             # two values: the search is guided by the first; the second (hlow) prunes against the best plan so far.
-            # hlow uses the exact travel rows of trucks aboard a ferry; the guide charges such a truck as if it
-            # stood at the ferry's port, which steers the weighted search better on the maps tried.
+            # The guide charges a package as if its truck carried it all the way and a truck aboard a ferry as
+            # if it stood at the ferry's port, which steers the weighted search better on the maps tried.
             hand = 0.0
             mx = 0.0
             mxg = 0.0
@@ -405,31 +426,34 @@ class _Model:
                     t = c - n
                     tl = s[1 + t]
                     if tl < n:
-                        best = gb = DT[t][tl][g]
+                        best = Dm[tl][g]
+                        gb = DT[t][tl][g]
+                        if gb == INF:
+                            # a truck that cannot drive may unload here for another truck
+                            for t2 in carriers[p]:
+                                if t2 != t:
+                                    tl2 = s[1 + t2]
+                                    v = row(t2, tl2, s[FO + tl2 - n] if tl2 >= n else -1)[tl] + DT[t2][tl][g]
+                                    if v < gb:
+                                        gb = v
                     else:
                         fp = s[FO + tl - n]
-                        best = row(t, tl, fp)[g]
+                        best = arow(dmk, Dm, cact[t], tl - n, fp)[g]
                         gb = DT[t][fp][g]
                     hand += cact[t]
-                    if best == INF and tl < n:
-                        # a truck that cannot drive may unload here for another truck
-                        for t2 in carriers[p]:
-                            if t2 != t:
-                                tl2 = s[1 + t2]
-                                v = row(t2, tl2, s[FO + tl2 - n] if tl2 >= n else -1)[tl] + DT[t2][tl][g]
-                                if v < best:
-                                    best = v
                 else:
                     x = c if c < n else s[1 + c - n]
                     best = gb = INF
+                    dx = Dm[x][g]
                     for t in carriers[p]:
                         tl = s[1 + t]
                         D = DT[t]
                         if tl < n:
-                            v = vg = D[tl][x] + D[x][g]
+                            v = D[tl][x] + dx
+                            vg = D[tl][x] + D[x][g]
                         else:
                             fp = s[FO + tl - n]
-                            v = row(t, tl, fp)[x] + D[x][g]
+                            v = row(t, tl, fp)[x] + dx
                             vg = D[fp][x] + D[x][g]
                         if v < best:
                             best = v
@@ -678,9 +702,12 @@ class _Model:
 
     def lower_bound(self, key, tgt):
         """Lower bounds of the expected steps (no death penalty, no sharing between packages): to deliver all
-        of tgt, and to deliver the cheapest single package of tgt. Returns (all, single)."""
+        of tgt, and to deliver the cheapest single package of tgt. Returns (all, single). Every move of a
+        package is charged the least any live truck pays for it, so packages may change trucks on the way."""
         n, T, F, P = self.n, self.T, self.F, self.P
         alive = key[T + F + P:]
+        live = [t for t in range(T) if alive[t] and self.mact[t] < INF]
+        dmk, Dm = self.dmin(live, True)
         mx = 0.0
         hand = 0.0
         single = INF
@@ -689,26 +716,24 @@ class _Model:
             if c < 0:
                 continue
             g = self.goal[p]
-            x = -1
             if c >= n and alive[c - n]:
                 t = c - n
-                best = self.trow(key, t, True)[g]
+                tl = key[t]
+                if tl < n:
+                    best = Dm[tl][g]
+                else:
+                    best = self.arow(dmk, Dm, self.mact[t], tl - n, key[self.FO + tl - n])[g]
                 hp = self.mact[t]
-                if best == INF and key[t] < n:
-                    x = key[t]
             else:
                 x = c if c < n else key[c - n]
                 best = INF
                 m = INF
-                for t in range(T):
-                    if alive[t] and self.cap[t] >= self.w[p]:
+                dx = Dm[x][g]
+                for t in live:
+                    if self.cap[t] >= self.w[p]:
                         m = min(m, self.mact[t])
+                        best = min(best, self.trow(key, t, True)[x] + dx)
                 hp = 2 * m
-            if x >= 0:
-                for t in range(T):
-                    if alive[t] and self.cap[t] >= self.w[p] and t != c - n:
-                        v = self.trow(key, t, True)[x] + self.DT0[t][x][g]
-                        best = min(best, v)
             hand += hp
             mx = max(mx, best)
             single = min(single, hp + best)
@@ -722,6 +747,8 @@ class _Model:
         groups = {}
         for p in tgt:
             c = key[T + self.F + p]
+            if c < 0:
+                continue                    # delivered already (by an earlier plan or a forced unload)
             x = c if c < n else self.pos(key, c - n)
             groups.setdefault(self.ucomp[x], []).append(p)
         parts = []
@@ -943,8 +970,11 @@ class Controller:
         for p in ranked:
             if perf() > t_end:
                 break
-            rest = [q for q in feas if q != p]
-            p2 = self._make_plan(single[p].steps[-1].after, rest, min(t_end, perf() + 0.5))
+            after = single[p].steps[-1].after
+            rest = [q for q in feas if q != p and after[m.PO + q] >= 0]
+            if not rest:
+                continue
+            p2 = self._make_plan(after, rest, min(t_end, perf() + 0.5))
             if p2 is not None:
                 cands.append(_Plan(single[p].steps + p2.steps, m.rmean))
         seen = set()
@@ -972,7 +1002,9 @@ class Controller:
                     break
                 steps = steps + best[2].steps
                 cur = steps[-1].after
-                left.remove(best[1])
+                # packages the plan delivered on the way are not targets any more (after a goal, cur is
+                # the start again and they are back)
+                left = [q for q in left if q != best[1] and cur[m.PO + q] >= 0]
                 order = order + (best[1],)
                 if order not in seen:
                     seen.add(order)
@@ -1056,7 +1088,9 @@ class Controller:
             k += 1
             mu = pl.m[j + 1] - m0
             var = pl.v[j + 1] - v0
-            if var > 1e-12:
+            if j - i + 1 > L:
+                pf = 0.0                    # every step takes at least one turn: it cannot finish in time
+            elif var > 1e-12:
                 pf = _phi((L + 0.5 - mu) / math.sqrt(var))
             else:
                 pf = 1.0 if mu <= L + 1e-9 else 0.0
@@ -1169,7 +1203,12 @@ class Controller:
             pl = self.plan
             mu = pl.m[-1] - pl.m[self.pi]
             var = pl.v[-1] - pl.v[self.pi]
-            pfin = _phi((L + 0.5 - mu) / math.sqrt(var)) if var > 1e-12 else (1.0 if mu <= L else 0.0)
+            if len(pl.steps) - self.pi > L:
+                pfin = 0.0
+            elif var > 1e-12:
+                pfin = _phi((L + 0.5 - mu) / math.sqrt(var))
+            else:
+                pfin = 1.0 if mu <= L else 0.0
             if pfin < 0.8:
                 feas = m.feasible(key)
                 if feas:

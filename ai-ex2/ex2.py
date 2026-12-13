@@ -48,8 +48,10 @@ PSI = 0.5           # value kept from a delivery that a truck death would have s
 SAFETY = 0.45       # share of the time limit this controller allows itself
 RESET_STEPS = 5
 MAX_NODES = 250000    # nodes one search may store (memory)
-REPICK_DROP = 0.9   # after a failure, pick again if the plan lost more than 10% of its value since the last pick
+REPICK_SHARE = 0.05  # share of the time limit for building candidates in picks after failed attempts
+SWITCH_GAIN = 0.03  # after a failed attempt, switch only to a plan worth this much more (relative)
 PMIN = 1e-12        # success probabilities below this are planned as 0 (their moments would overflow)
+R_EXACT = 8         # with at most this many spare steps, the chance of finishing in time is computed exactly
 
 
 def _phi(z):
@@ -887,22 +889,68 @@ class _Step:
 
 
 class _Plan:
-    """A list of steps with prefix sums of their expected durations, variances and survival."""
+    """A list of steps with prefix sums of their expected durations, variances and survival, and of the logs and
+    powers of the chance that a step resolves at its first attempt (for the exact law with few spare steps)."""
 
     def __init__(self, steps, rmean):
         self.steps = steps
         m = [0.0]
         v = [0.0]
         ls = [0.0]
+        lp = [0.0]
+        px = [[0.0] for _ in range(R_EXACT)]
         dels = []
         for i, st in enumerate(steps):
             m.append(m[-1] + st.mean)
             v.append(v[-1] + st.var)
             ls.append(ls[-1] + (math.log(st.surv) if st.surv > 0 else -50.0))
+            # each step's attempt count is geometric with mean 1/p, where p is the chance to resolve per attempt
+            p = 1.0 / st.mean
+            lp.append(lp[-1] + math.log(p))
+            x = 1.0 - p
+            xk = 1.0
+            for k in range(R_EXACT):
+                xk *= x
+                px[k].append(px[k][-1] + xk)
             if st.pkg >= 0:
                 dels.append((i, rmean[st.pkg], st.goal))
-        self.m, self.v, self.ls, self.dels = m, v, ls, dels
+        self.m, self.v, self.ls, self.lp, self.px, self.dels = m, v, ls, lp, px, dels
         self.full = bool(dels) and dels[-1][2]
+
+    def mv(self, a, b):
+        """Mean and variance of the attempts of steps a..b-1. A difference of prefix sums loses the small terms
+        when a step before a is huge (a variance of 1e18 absorbs later variances of 2), so then sum directly."""
+        mu = self.m[b] - self.m[a]
+        var = self.v[b] - self.v[a]
+        if mu < 1e-6 * self.m[b] or var < 1e-6 * self.v[b]:
+            st = self.steps
+            mu = math.fsum(st[k].mean for k in range(a, b))
+            var = math.fsum(st[k].var for k in range(a, b))
+        return mu, var
+
+    def ptime(self, a, b, L, mv=None):
+        """Chance that steps a..b-1 all resolve within L attempts. 0 if there are more steps than L. With
+        r = L - (b - a) <= R_EXACT spare steps it is exact: the failures before each step resolves are geometric,
+        P(failures = t) = prod(p) * h_t(x) with x = 1 - p and h_t the complete homogeneous symmetric polynomial,
+        and t * h_t = sum_{q=1..t} p_q * h_{t-q} with the power sums p_q = sum x**q (Newton's identities; every
+        term is >= 0). Otherwise the normal approximation with continuity correction."""
+        n = b - a
+        if n > L:
+            return 0.0
+        r = L - n
+        if r <= R_EXACT:
+            ps = [self.px[k][b] - self.px[k][a] for k in range(r)]
+            h = [1.0]
+            tot = 1.0
+            for t in range(1, r + 1):
+                ht = sum(ps[q - 1] * h[t - q] for q in range(1, t + 1)) / t
+                h.append(ht)
+                tot += ht
+            return min(1.0, math.exp(self.lp[b] - self.lp[a]) * tot)
+        mu, var = mv if mv is not None else self.mv(a, b)
+        if var > 1e-12:
+            return _phi((L + 0.5 - mu) / math.sqrt(var))
+        return 1.0 if mu <= L + 1e-9 else 0.0
 
 
 # ---------------------------------------------------------------------------------------- controller
@@ -923,10 +971,7 @@ class Controller:
         self.bugs = 0
         self.errors = 0
         self.repicked = None    # (plan, pi + L) at the last re-pick check of the plan's current use
-        self.rp_stop = 0        # the earliest delivery (counted from the plan's start) after which the plan's
-                                # best option stopped, over the plan's checks so far
-        self.rp_low = False     # whether the plan was already unlikely to finish at an earlier check
-        self.rp_v = 0.0         # the plan's value at its first check or at its last re-pick, whichever is later
+        self.rp_time = 0.0      # seconds spent in picks after failed attempts
         try:
             self.m = _Model(game)
             self.K0 = self.m.key_of(game.initial_state)
@@ -1084,15 +1129,8 @@ class Controller:
         return V0[i] * (1.0 - f) + V0[i + 1] * f
 
     def _pfin(self, pl, i, L):
-        """Normal approximation of the chance that plan pl finishes from step i within L steps (0 if more plan
-        steps are left than L)."""
-        if len(pl.steps) - i > L:
-            return 0.0
-        mu = pl.m[-1] - pl.m[i]
-        var = pl.v[-1] - pl.v[i]
-        if var > 1e-12:
-            return _phi((L + 0.5 - mu) / math.sqrt(var))
-        return 1.0 if mu <= L else 0.0
+        """Chance that plan pl finishes from step i within L steps (exact with few spare steps, else normal)."""
+        return pl.ptime(i, len(pl.steps), L)
 
     def _eval(self, pl, i, L):
         """Value of following plan pl from step i with L steps left, stopping after the best number
@@ -1101,20 +1139,16 @@ class Controller:
         bestk = 0
         acc = 0.0
         k = 0
-        m0, v0, l0 = pl.m[i], pl.v[i], pl.ls[i]
+        l0 = pl.ls[i]
         G = self.m.G
         for j, r, isgoal in pl.dels:
             if j < i:
                 continue
             k += 1
-            mu = pl.m[j + 1] - m0
-            var = pl.v[j + 1] - v0
-            if j - i + 1 > L:
-                pf = 0.0                    # every step takes at least one turn: it cannot finish in time
-            elif var > 1e-12:
-                pf = _phi((L + 0.5 - mu) / math.sqrt(var))
-            else:
-                pf = 1.0 if mu <= L + 1e-9 else 0.0
+            mv = pl.mv(i, j + 1)
+            mu = mv[0]
+            # 0 if more steps than L (each takes at least one turn), exact with few spare steps, else normal
+            pf = pl.ptime(i, j + 1, L, mv)
             sv = math.exp(pl.ls[j + 1] - l0)
             wt = sv + PSI * (1.0 - sv)
             acc += r * pf * wt
@@ -1219,40 +1253,32 @@ class Controller:
             if self.plan is None:
                 return "RESET"
 
-        # pick again what to deliver when the plan's outlook gets worse. The plan is checked at its first decision
-        # away from K0, and again after every failed attempt (while its steps succeed, pi + L stays the same, and a
-        # failure lowers it). A check picks again when the plan is now worth less than a RESET (k = 0), or when it
-        # is new and unlikely to finish; after a failure, also when it has just become unlikely to finish, when its
-        # best option now stops at an earlier delivery of the plan than at every earlier check, or when its value
-        # fell below REPICK_DROP times its value at the last pick. Picking at every failure made long runs with many
-        # failures up to 2.4 times slower, with the same rewards on my test problems
+        # pick again what to deliver. A plan is checked at its first decision away from K0, and again after every
+        # failed attempt: while its steps succeed, pi + L stays the same, and a failure lowers it (a ferry drift
+        # carries the check state over, see _patch_drift). The first check picks again only if the plan will
+        # likely not finish or is worth less than a RESET; a check after a failure always picks again, but
+        # switches only for a gain of SWITCH_GAIN: the best of many estimated values tends to be too high, and
+        # switching at every small gain lost reward on my random problems. A pick that has to build candidates
+        # for a new key costs up to 1.5 s, so once those after-failure picks have used REPICK_SHARE of the time
+        # limit, they only compare candidates already built for this key
         if key != self.K0 and (self.plan, self.pi + L) != self.repicked:
             pl = self.plan
             new = self.repicked is None or self.repicked[0] is not pl
             v_old, k_old = self._eval(pl, self.pi, L)
-            stop = k_old + sum(1 for d in pl.dels if d[0] < self.pi)
-            low = self._pfin(pl, self.pi, L) < 0.8
-            if new:
-                go = low or k_old == 0
-            else:
-                go = (k_old == 0 or stop < self.rp_stop or (low and not self.rp_low)
-                      or v_old < REPICK_DROP * self.rp_v)
-            self.rp_stop = stop if new else min(self.rp_stop, stop)
-            self.rp_low = low or (self.rp_low and not new)
-            if new or go:
-                self.rp_v = v_old
-            if go:
+            if not new or k_old == 0 or self._pfin(pl, self.pi, L) < 0.8:
                 feas = m.feasible(key)
                 if feas:
-                    alt = self._pick(key, L, feas)
+                    if new:
+                        alt = self._pick(key, L, feas)
+                    else:
+                        t = time.perf_counter()
+                        alt = self._pick(key, L, feas, build=self.rp_time < REPICK_SHARE * self.limit)
+                        self.rp_time += time.perf_counter() - t
                     if alt is not None:
-                        v_new, k_new = self._eval(alt, 0, L)
-                        if v_new > v_old + 1e-6:
+                        v_new, _ = self._eval(alt, 0, L)
+                        if v_new > v_old + 1e-6 + (0.0 if new else SWITCH_GAIN * v_old):
                             self.plan = alt
                             self.pi = 0
-                            self.rp_stop = k_new
-                            self.rp_v = v_new
-                            self.rp_low = self._pfin(alt, 0, L) < 0.8
             self.repicked = (self.plan, self.pi + L)
 
         _, k = self._eval(self.plan, self.pi, L)
@@ -1294,8 +1320,13 @@ class Controller:
             return False
         new = _Step(self.m.sail_action(f, src, b), key, st.after,
                     st.mean, st.var, st.surv, st.pkg, st.goal, st.sail)
-        self.plan = _Plan([new] + self.plan.steps[self.last + 1:], self.m.rmean)
+        old, cut = self.plan, self.last
+        self.plan = _Plan([new] + old.steps[cut + 1:], self.m.rmean)
         self.pi = 0
+        # the patched plan continues the same use: carry the re-pick state over, with positions shifted by the
+        # cut prefix, so that the drift counts as the failed attempt it is
+        if self.repicked is not None and self.repicked[0] is old:
+            self.repicked = (self.plan, self.repicked[1] - cut)
         return True
 
     def _replan(self, key, L):
@@ -1324,13 +1355,14 @@ class Controller:
         self.plan = self._pick(key, L, feas)
         self.pi = 0
 
-    def _pick(self, key, L, feas):
-        """The best candidate plan from key for L steps left (candidates are cached per key)."""
+    def _pick(self, key, L, feas, build=True):
+        """The best candidate plan from key for L steps left (candidates are cached per key; with build=False,
+        only cached candidates are compared)."""
         ck = (key, tuple(feas))
         if ck in self.cache:
             cands = self.cache[ck]
         else:
-            if self._left() < 0.5:
+            if not build or self._left() < 0.5:
                 return None
             budget = max(0.0, min(1.5, 0.2 * self._left()))
             cands, _ = self._candidates(key, feas, time.perf_counter() + budget, (2.0, 1.5))

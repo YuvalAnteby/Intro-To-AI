@@ -37,7 +37,9 @@ import heapq
 import math
 import time
 from array import array
+from bisect import bisect_left
 from collections import OrderedDict, deque
+from fractions import Fraction
 
 id = ["212152896"]
 
@@ -46,6 +48,7 @@ INF = float("inf")
 KAPPA = 4.0         # extra plan cost (in steps) per expected truck death
 BETA = 0.35         # how much of the movement of the other packages the heuristic adds
 PSI = 0.5           # value kept from a delivery that a truck death would have stopped
+RESCUE_STEPS = 2    # spare plan steps that keeping that value needs (a RESCUE, and the failed move again)
 SAFETY = 0.45       # share of the time limit this controller allows itself
 RESET_STEPS = 5
 MAX_NODES = 250000    # nodes one search may store (memory)
@@ -53,9 +56,20 @@ REPICK_SHARE = 0.05  # share of the time limit for building candidates in picks 
 SWITCH_GAIN = 0.03  # after a failed attempt, switch only to a plan worth this much more (relative)
 PMIN = 1e-12        # success probabilities below this are planned as 0 (their moments would overflow)
 LAW_CACHE = 256     # laws of plans (see _Plan.law) kept besides those of the constructor's candidates
+LAW_WORDS = 2000000  # and at most this many 8-byte words of them (see _Plan.law), besides the newest
+WORDS_ROW = 40      # words counted for one row of a law besides its numbers (an over-estimate, see _Plan.law)
+VAL_MAX = 2.0 ** 1000  # rewards are scaled (by a power of 2) so that 2 (H + 1) (sum of means + G) stays below this
 
 
 # ---------------------------------------------------------------------------------------- model
+
+def _exact(x):
+    """A reward as an exact rational. The problem check allows an infinite float reward; it counts as the
+    largest double."""
+    if isinstance(x, float) and math.isinf(x):
+        x = 1.7976931348623157e308
+    return Fraction(x)
+
 
 class _Model:
     """Everything static about the problem, and the deterministic expected-cost planner."""
@@ -75,11 +89,21 @@ class _Model:
         self.cap = [game.truck_capacity[t] for t in self.tids]
         self.w = [game.package_weight[p] for p in self.pids]
         self.goal = [int(game.package_goal[p]) for p in self.pids]
-        self.rmean = []
-        for p in self.pids:
-            r = tuple(game.package_rewards[p])
-            self.rmean.append(float(sum(r)) / len(r) if r else 0.0)
-        self.G = float(game.goal_reward)
+        # mean rewards, exactly (float(sum(r)) overflows for [10**308, 10**308], whose mean is a double), scaled
+        # by 2**-k so that no value the controller computes can overflow: every value is at most about
+        # (H + 2) (sum of means + G) (proof, A-FP). Scaling by a power of 2 is exact and keeps every comparison
+        # of values; k = 0 unless the rewards are astronomically large
+        means = [sum(map(_exact, game.package_rewards[p]), Fraction(0)) / max(1, len(game.package_rewards[p]))
+                 for p in self.pids]
+        gx = _exact(game.goal_reward)
+        big = 2 * (int(game.horizon) + 1) * (sum(means, Fraction(0)) + gx)
+        k = 0
+        if big > VAL_MAX:
+            k = big.numerator.bit_length() - big.denominator.bit_length() + 1 - 1000
+        self.rscale = k             # values are in units of 2**k rewards
+        sc = Fraction(1, 1 << k)
+        self.rmean = [float(x * sc) for x in means]
+        self.G = float(gx * sc)
         self.fports = [tuple(sorted(game.ferry_ports[f])) for f in self.fids]
         self.fcap = [int(game.ferry_capacity[f]) for f in self.fids]
 
@@ -900,8 +924,9 @@ class _Plan:
             if st.pkg >= 0:
                 dels.append((i, rmean[st.pkg], st.goal))
         self.m, self.ls, self.dels = m, ls, dels
+        self.dpos = [d[0] for d in dels]
         self.full = bool(dels) and dels[-1][2]
-        self.laws = {}      # start a -> (L, rows, fin), see law
+        self.laws = {}      # start a -> (L, rows, fin, words), see law
         self.kept = False   # the constructor's candidates keep their laws (the others are in an LRU cache)
 
     def mean(self, a, b):
@@ -920,7 +945,11 @@ class _Plan:
         for r = 0..L - (j - a + 1) (stored up to the first value >= 1; later values are 1). Each step's failures
         before it resolves are geometric, P(F_k = t) = p x**t with p = 1/mean, x = 1 - p, so the law of the sum
         after one more step is g[t] = p f[t] + x g[t-1], exact up to any truncation (every term is >= 0).
-        Computed once per (a, L or more) and cached in self.laws. Cost O((number of steps) * L)."""
+        Computed once per (a, L or more) and cached in self.laws. Cost O(log D + min(n - a, L) * L) for D
+        deliveries and n steps. words is the memory it holds, counted in 8-byte words: two per stored number,
+        WORDS_ROW per row (the tuple, its numbers and the array header), and 2 WORDS_ROW for the law itself and its
+        entry in the LRU cache of the controller. I measured at most 0.7 of this with tracemalloc on my own plans
+        (the law alone, without CPython's shared free list of floats)."""
         got = self.laws.get(a)
         if got is not None and got[0] >= L:
             return got
@@ -933,9 +962,8 @@ class _Plan:
         prev = a
         ls0 = self.ls[a]
         dels = self.dels
-        di = 0
-        while di < len(dels) and dels[di][0] < a:
-            di += 1
+        di = bisect_left(self.dpos, a)      # the first delivery at or after a
+        words = 2 * WORDS_ROW
         for k in range(a, min(n, a + L)):
             m = L - (k - a)         # failures 0..m-1 still fit after this step
             st = steps[k]
@@ -964,7 +992,8 @@ class _Plan:
                     di += 1
                 if k == n - 1:
                     fin = cdf
-        got = (L, rows, fin)
+                words += 2 * len(cdf) + WORDS_ROW
+        got = (L, rows, fin, words)
         self.laws[a] = got
         return got
 
@@ -993,7 +1022,8 @@ class Controller:
         self.errors = 0
         self.checked = False    # whether the current use of the plan has had its first re-pick check
         self.rp_time = 0.0      # seconds spent in picks after failed attempts
-        self.lru = OrderedDict()  # (plan, start) of the laws kept by _law, least recently used first
+        self.lru = OrderedDict()  # (plan, start) -> words of the laws kept by _law, least recently used first
+        self.lru_words = 0
         try:
             self.m = _Model(game)
             self.K0 = self.m.key_of(game.initial_state)
@@ -1160,18 +1190,19 @@ class Controller:
         return min(b, a + f * (b - a))
 
     def _law(self, pl, i, L):
-        """pl.law(i, L). Laws take O(deliveries * L) memory each, so apart from those of the constructor's
-        candidates from step 0, they are kept in an LRU cache of LAW_CACHE entries."""
+        """pl.law(i, L). Laws take O(min(deliveries, L) * L) memory each, so apart from those of the constructor's
+        candidates from step 0, they are kept in an LRU cache of at most LAW_CACHE laws and LAW_WORDS words
+        (the newest law is always kept, whatever its size)."""
         if pl.kept and i == 0:
             return pl.law(0, L)
         got = pl.law(i, L)
         k = (pl, i)             # (the module's name id is the student ID, so the plan object itself is the key)
-        self.lru[k] = None
-        self.lru.move_to_end(k)
-        while len(self.lru) > LAW_CACHE:
-            (p0, i0), _ = self.lru.popitem(last=False)
-            if not (p0.kept and i0 == 0):
-                p0.laws.pop(i0, None)
+        self.lru_words += got[3] - self.lru.pop(k, 0)
+        self.lru[k] = got[3]    # (re-inserted last: the most recently used)
+        while len(self.lru) > 1 and (len(self.lru) > LAW_CACHE or self.lru_words > LAW_WORDS):
+            (p0, i0), w0 = self.lru.popitem(last=False)
+            self.lru_words -= w0
+            p0.laws.pop(i0, None)
         return got
 
     def _pfin(self, pl, i, L):
@@ -1198,7 +1229,10 @@ class Controller:
                 break
             k += 1
             pf = _cdf(cdf, L - c)      # exact chance that steps i..j resolve within L attempts
-            wt = sv + PSI * (1.0 - sv)
+            # weight of the reward: the chance sv that no truck dies, and, heuristically, PSI of the rest, which
+            # other trucks might still deliver. A rescue needs at least RESCUE_STEPS more plan steps (a RESCUE, and
+            # the move that killed the truck done again), so a delivery with fewer spare steps gets no such credit
+            wt = sv + PSI * (1.0 - sv) if L - c >= RESCUE_STEPS else sv
             acc += r * pf * wt
             if isgoal:
                 acc += G * pf * wt
@@ -1302,7 +1336,7 @@ class Controller:
                 return "RESET"
 
         if self.plan is None:
-            self._replan(key, L)
+            self._replan(key, L, failed)
             if self.plan is None:
                 return "RESET"
 
@@ -1378,7 +1412,7 @@ class Controller:
         self.pi = 0
         return True
 
-    def _replan(self, key, L):
+    def _replan(self, key, L, failed=False):
         m = self.m
         self.plan = None
         self.pi = 0
@@ -1401,7 +1435,14 @@ class Controller:
         tol = 1e-9 * (1.0 + rsum + m.G + self.V0[self.H])
         if ub < self._V(L - RESET_STEPS) - tol:
             return
-        self.plan = self._pick(key, L, feas)
+        if failed:
+            # right after a failed attempt (at K0 when no plan of the cycle choice can finish, or after a failure
+            # that left the plan): the pick is timed and capped like the other after-failure picks (Lemma B.7)
+            t = time.perf_counter()
+            self.plan = self._pick(key, L, feas, cap=REPICK_SHARE * self.limit - self.rp_time)
+            self.rp_time += time.perf_counter() - t
+        else:
+            self.plan = self._pick(key, L, feas)
         self.pi = 0
 
     def _pick(self, key, L, feas, cap=None):

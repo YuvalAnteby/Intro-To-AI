@@ -59,16 +59,30 @@ LAW_CACHE = 256     # laws of plans (see _Plan.law) kept besides those of the co
 LAW_WORDS = 2000000  # and at most this many 8-byte words of them (see _Plan.law), besides the newest
 WORDS_ROW = 40      # words counted for one row of a law besides its numbers (an over-estimate, see _Plan.law)
 VAL_MAX = 2.0 ** 1000  # rewards are scaled (by a power of 2) so that 2 (H + 1) (sum of means + G) stays below this
+TINY = 2.0 ** -1022   # the smallest normal double: no positive mean reward is scaled below it
 
 
 # ---------------------------------------------------------------------------------------- model
 
-def _exact(x):
-    """A reward as an exact rational. The problem check allows an infinite float reward; it counts as the
-    largest double."""
-    if isinstance(x, float) and math.isinf(x):
-        x = 1.7976931348623157e308
-    return Fraction(x)
+def _reward_means(game):
+    """Exact mean rewards of the packages (in the order of sorted IDs) and the goal reward, as rationals. The
+    problem check allows a reward of +inf; it is replaced by a finite value TOP so large that a mean with a +inf in
+    it exceeds every finite total of a run by a factor of 2**64 or more (a modified objective, see the proof)."""
+    lists = [list(game.package_rewards[p]) for p in sorted(game.package_weight)]
+    g = game.goal_reward
+
+    def isinf(x):
+        return isinstance(x, float) and math.isinf(x)
+
+    fin = sum((max([Fraction(x) for x in r if not isinf(x)], default=Fraction(0)) for r in lists), Fraction(0))
+    if not isinf(g):
+        fin += Fraction(g)
+    top = (fin + 1) * (2 ** 65 * (int(game.horizon) + 1) * max([len(r) for r in lists] + [1]))
+
+    def ex(x):
+        return top if isinf(x) else Fraction(x)
+
+    return [sum(map(ex, r), Fraction(0)) / max(1, len(r)) for r in lists], ex(g)
 
 
 class _Model:
@@ -91,19 +105,20 @@ class _Model:
         self.goal = [int(game.package_goal[p]) for p in self.pids]
         # mean rewards, exactly (float(sum(r)) overflows for [10**308, 10**308], whose mean is a double), scaled
         # by 2**-k so that no value the controller computes can overflow: every value is at most about
-        # (H + 2) (sum of means + G) (proof, A-FP). Scaling by a power of 2 is exact and keeps every comparison
-        # of values; k = 0 unless the rewards are astronomically large
-        means = [sum(map(_exact, game.package_rewards[p]), Fraction(0)) / max(1, len(game.package_rewards[p]))
-                 for p in self.pids]
-        gx = _exact(game.goal_reward)
+        # (H + 2) (sum of means + G) + 1 (proof, Lemma E.2a); k = 0 unless the rewards are astronomically large.
+        # Every absolute margin on values (the tie tolerance, the switch margin, the 1 of the skip margin) is
+        # scaled with them (self.unit), so in exact arithmetic the decisions are those of the unscaled problem. A
+        # positive mean that the scaling would push below the smallest normal double is raised to it (proof, 1.1)
+        means, gx = _reward_means(game)
         big = 2 * (int(game.horizon) + 1) * (sum(means, Fraction(0)) + gx)
         k = 0
         if big > VAL_MAX:
             k = big.numerator.bit_length() - big.denominator.bit_length() + 1 - 1000
         self.rscale = k             # values are in units of 2**k rewards
+        self.unit = math.ldexp(1.0, -k)
         sc = Fraction(1, 1 << k)
-        self.rmean = [float(x * sc) for x in means]
-        self.G = float(gx * sc)
+        self.rmean = [max(float(x * sc), TINY) if x > 0 else 0.0 for x in means]
+        self.G = max(float(gx * sc), TINY) if gx > 0 else 0.0
         self.fports = [tuple(sorted(game.ferry_ports[f])) for f in self.fids]
         self.fcap = [int(game.ferry_capacity[f]) for f in self.fids]
 
@@ -335,6 +350,16 @@ class _Model:
     def trow(self, key, t, zero=False):
         c = key[t]
         return self.row(t, c, key[self.FO + c - self.n] if c >= self.n else -1, zero)
+
+    def helper(self, key, p, t):
+        """Could a truck other than t carry package p to its destination: room for p, a usable action cost, and a
+        finite travel cost from where it stands in key (ferries included)? Whether it is alive is not checked (see
+        the proof, D.6). Only the survival credit of _eval uses this (a heuristic)."""
+        g = self.goal[p]
+        for u in range(self.T):
+            if u != t and self.cap[u] >= self.w[p] and self.cact[u] < INF and self.trow(key, u)[g] < INF:
+                return True
+        return False
 
     def feasible(self, key):
         """Undelivered packages that some live truck can still bring to their destination."""
@@ -864,11 +889,12 @@ class _Model:
                 act = "UNLOAD{%d,%d}" % (pids[p], tids[t])
                 if here == self.goal[p]:
                     cur[PO + p] = -1
+                    hp = self.helper(before, p, t)
                     if all(cur[PO + q] < 0 for q in range(P)):
-                        steps.append(_Step(act, before, K0, self.mact[t], self.vact[t], 1.0, p, True, None))
+                        steps.append(_Step(act, before, K0, self.mact[t], self.vact[t], 1.0, p, True, None, hp))
                         cur = list(K0)
                         break
-                    steps.append(_Step(act, before, tuple(cur), self.mact[t], self.vact[t], 1.0, p, False, None))
+                    steps.append(_Step(act, before, tuple(cur), self.mact[t], self.vact[t], 1.0, p, False, None, hp))
                 else:
                     cur[PO + p] = here
                     steps.append(_Step(act, before, tuple(cur), self.mact[t], self.vact[t], 1.0, -1, False, None))
@@ -895,9 +921,11 @@ class _Model:
 
 
 class _Step:
-    __slots__ = ("action", "before", "after", "mean", "var", "surv", "pkg", "goal", "sail")
+    """One engine action of a plan. helper, for a delivery, is _Model.helper of the delivering truck in the key
+    before it (used only by the survival credit of _eval, a heuristic)."""
+    __slots__ = ("action", "before", "after", "mean", "var", "surv", "pkg", "goal", "sail", "helper")
 
-    def __init__(self, action, before, after, mean, var, surv, pkg, goal, sail):
+    def __init__(self, action, before, after, mean, var, surv, pkg, goal, sail, helper=True):
         self.action = action
         self.before = before
         self.after = after
@@ -907,6 +935,7 @@ class _Step:
         self.pkg = pkg
         self.goal = goal
         self.sail = sail
+        self.helper = helper
 
 
 class _Plan:
@@ -938,10 +967,11 @@ class _Plan:
         return mu
 
     def law(self, a, L):
-        """From step a with L steps left: rows (j, reward, goal, mu, sv, cdf) for the deliveries j >= a with
-        j - a + 1 <= L, and fin = cdf of the last step (None if it is more than L steps away). mu is the expected
+        """From step a with L steps left: rows (j, reward, goal, mu, sv, helper, cdf) for the deliveries j >= a
+        with j - a + 1 <= L, and fin = cdf of the last step (None if it is more than L steps away). mu is the expected
         number of attempts of steps a..j (summed between deliveries, so each step is re-summed at most once), sv the
-        chance that no truck dies in them, and cdf[r] the exact chance that they have at most r failures in all,
+        chance that no truck dies in them, helper the step's flag (see _Step), and cdf[r] the exact chance that they
+        have at most r failures in all,
         for r = 0..L - (j - a + 1) (stored up to the first value >= 1; later values are 1). Each step's failures
         before it resolves are geometric, P(F_k = t) = p x**t with p = 1/mean, x = 1 - p, so the law of the sum
         after one more step is g[t] = p f[t] + x g[t-1], exact up to any truncation (every term is >= 0).
@@ -988,7 +1018,7 @@ class _Plan:
                     mu += self.mean(prev, k + 1)
                     prev = k + 1
                     sv = math.exp(self.ls[k + 1] - ls0)
-                    rows.append((k, dels[di][1], st.goal, mu, sv, cdf))
+                    rows.append((k, dels[di][1], st.goal, mu, sv, st.helper, cdf))
                     di += 1
                 if k == n - 1:
                     fin = cdf
@@ -1221,25 +1251,27 @@ class Controller:
         acc = 0.0
         k = 0
         G = self.m.G
+        eps = 1e-9 * self.m.unit    # the tie tolerance, 1e-9 of the problem's reward unit
         # a delivery more than L steps away has chance 0, and so has every later one: they cannot beat the
         # options before them, so the law lists only the deliveries within L steps
-        for j, r, isgoal, mu, sv, cdf in self._law(pl, i, L)[1]:
+        for j, r, isgoal, mu, sv, hp, cdf in self._law(pl, i, L)[1]:
             c = j - i + 1
             if c > L:
                 break
             k += 1
             pf = _cdf(cdf, L - c)      # exact chance that steps i..j resolve within L attempts
             # weight of the reward: the chance sv that no truck dies, and, heuristically, PSI of the rest, which
-            # other trucks might still deliver. A rescue needs at least RESCUE_STEPS more plan steps (a RESCUE, and
-            # the move that killed the truck done again), so a delivery with fewer spare steps gets no such credit
-            wt = sv + PSI * (1.0 - sv) if L - c >= RESCUE_STEPS else sv
+            # other trucks might still deliver. That needs another truck able to carry the package to its
+            # destination (hp), and at least RESCUE_STEPS more plan steps (a RESCUE, and the move that killed the
+            # truck done again); otherwise there is no such credit
+            wt = sv + PSI * (1.0 - sv) if hp and L - c >= RESCUE_STEPS else sv
             acc += r * pf * wt
             if isgoal:
                 acc += G * pf * wt
                 val = acc + self._V(L - mu)
             else:
                 val = acc + self._V(L - mu - RESET_STEPS)
-            if val > best + 1e-9:
+            if val > best + eps:
                 best = val
                 bestk = k
         return best, bestk
@@ -1362,7 +1394,7 @@ class Controller:
                         alt = self._pick(key, L, feas)
                     if alt is not None:
                         v_new, _ = self._eval(alt, 0, L)
-                        if v_new > v_old + 1e-6 + (0.0 if first else SWITCH_GAIN * v_old):
+                        if v_new > v_old + 1e-6 * m.unit + (0.0 if first else SWITCH_GAIN * v_old):
                             self.plan = alt
                             self.pi = 0
             self.checked = True
@@ -1432,7 +1464,7 @@ class Controller:
         ub = rsum + cont
         # skip only with a margin: ub and _eval add the same numbers in different orders, and with very large
         # rewards the rounding can differ (2**53 + 1 + 1 is 2**53, but 2**53 + (1 + 1) is not)
-        tol = 1e-9 * (1.0 + rsum + m.G + self.V0[self.H])
+        tol = 1e-9 * (m.unit + rsum + m.G + self.V0[self.H])
         if ub < self._V(L - RESET_STEPS) - tol:
             return
         if failed:
@@ -1453,13 +1485,12 @@ class Controller:
         if ck in self.cache:
             cands = self.cache[ck]
         else:
-            if self._left() < 0.5:
+            left = self._left()         # read once: two readings could differ (Lemma B.7)
+            if left < 0.5 or (cap is not None and cap < 0.1):
                 return None
-            budget = max(0.0, min(1.5, 0.2 * self._left()))
+            budget = max(0.0, min(1.5, 0.2 * left))
             capped = cap is not None and cap < budget
             if capped:
-                if cap < 0.1:
-                    return None
                 budget = cap
             cands, _ = self._candidates(key, feas, time.perf_counter() + budget, (2.0, 1.5))
             if not capped:

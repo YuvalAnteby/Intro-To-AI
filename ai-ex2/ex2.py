@@ -48,6 +48,8 @@ PSI = 0.5           # value kept from a delivery that a truck death would have s
 SAFETY = 0.45       # share of the time limit this controller allows itself
 RESET_STEPS = 5
 MAX_NODES = 250000    # nodes one search may store (memory)
+REPICK_DROP = 0.9   # after a failure, pick again if the plan lost more than 10% of its value since the last pick
+PMIN = 1e-12        # success probabilities below this are planned as 0 (their moments would overflow)
 
 
 def _phi(z):
@@ -138,6 +140,8 @@ class _Model:
         for t in self.tids:
             s = float(game.truck_success_prob[t])
             d = float(game.truck_death_prob[t])
+            if s < PMIN:
+                s = 0.0     # for s = 1e-200, s * s is 0.0 and the variance below would divide by zero
             if s > 0:
                 self.cact.append(1.0 / s)
                 self.mact.append(1.0 / s)
@@ -166,6 +170,8 @@ class _Model:
             k = len(self.fports[i])
             aim = k >= 3 and (1.0 - q) / (k - 1) > q
             qe = (1.0 - q) / (k - 1) if aim else q
+            if qe < PMIN:
+                qe = 0.0
             self.aim.append(aim)
             self.csail.append(1.0 / qe if qe > 0 else INF)
             self.vsail.append((1.0 - qe) / (qe * qe) if qe > 0 else 0.0)
@@ -916,7 +922,11 @@ class Controller:
         self.cands = []
         self.bugs = 0
         self.errors = 0
-        self.repicked = None
+        self.repicked = None    # (plan, pi + L) at the last re-pick check of the plan's current use
+        self.rp_stop = 0        # the earliest delivery (counted from the plan's start) after which the plan's
+                                # best option stopped, over the plan's checks so far
+        self.rp_low = False     # whether the plan was already unlikely to finish at an earlier check
+        self.rp_v = 0.0         # the plan's value at its first check or at its last re-pick, whichever is later
         try:
             self.m = _Model(game)
             self.K0 = self.m.key_of(game.initial_state)
@@ -1073,6 +1083,17 @@ class Controller:
         f = x - i
         return V0[i] * (1.0 - f) + V0[i + 1] * f
 
+    def _pfin(self, pl, i, L):
+        """Normal approximation of the chance that plan pl finishes from step i within L steps (0 if more plan
+        steps are left than L)."""
+        if len(pl.steps) - i > L:
+            return 0.0
+        mu = pl.m[-1] - pl.m[i]
+        var = pl.v[-1] - pl.v[i]
+        if var > 1e-12:
+            return _phi((L + 0.5 - mu) / math.sqrt(var))
+        return 1.0 if mu <= L else 0.0
+
     def _eval(self, pl, i, L):
         """Value of following plan pl from step i with L steps left, stopping after the best number
         of deliveries (then RESET, or the goal if the plan reaches it). Returns (value, deliveries)."""
@@ -1198,28 +1219,41 @@ class Controller:
             if self.plan is None:
                 return "RESET"
 
-        # near the end of the run: if this plan will likely not finish, pick again what to deliver
-        if self.plan is not self.repicked and key != self.K0:
+        # pick again what to deliver when the plan's outlook gets worse. The plan is checked at its first decision
+        # away from K0, and again after every failed attempt (while its steps succeed, pi + L stays the same, and a
+        # failure lowers it). A check picks again when the plan is now worth less than a RESET (k = 0), or when it
+        # is new and unlikely to finish; after a failure, also when it has just become unlikely to finish, when its
+        # best option now stops at an earlier delivery of the plan than at every earlier check, or when its value
+        # fell below REPICK_DROP times its value at the last pick. Picking at every failure made long runs with many
+        # failures up to 2.4 times slower, with the same rewards on my test problems
+        if key != self.K0 and (self.plan, self.pi + L) != self.repicked:
             pl = self.plan
-            mu = pl.m[-1] - pl.m[self.pi]
-            var = pl.v[-1] - pl.v[self.pi]
-            if len(pl.steps) - self.pi > L:
-                pfin = 0.0
-            elif var > 1e-12:
-                pfin = _phi((L + 0.5 - mu) / math.sqrt(var))
+            new = self.repicked is None or self.repicked[0] is not pl
+            v_old, k_old = self._eval(pl, self.pi, L)
+            stop = k_old + sum(1 for d in pl.dels if d[0] < self.pi)
+            low = self._pfin(pl, self.pi, L) < 0.8
+            if new:
+                go = low or k_old == 0
             else:
-                pfin = 1.0 if mu <= L else 0.0
-            if pfin < 0.8:
+                go = (k_old == 0 or stop < self.rp_stop or (low and not self.rp_low)
+                      or v_old < REPICK_DROP * self.rp_v)
+            self.rp_stop = stop if new else min(self.rp_stop, stop)
+            self.rp_low = low or (self.rp_low and not new)
+            if new or go:
+                self.rp_v = v_old
+            if go:
                 feas = m.feasible(key)
                 if feas:
                     alt = self._pick(key, L, feas)
                     if alt is not None:
-                        v_old, _ = self._eval(pl, self.pi, L)
-                        v_new, _ = self._eval(alt, 0, L)
+                        v_new, k_new = self._eval(alt, 0, L)
                         if v_new > v_old + 1e-6:
                             self.plan = alt
                             self.pi = 0
-                self.repicked = self.plan
+                            self.rp_stop = k_new
+                            self.rp_v = v_new
+                            self.rp_low = self._pfin(alt, 0, L) < 0.8
+            self.repicked = (self.plan, self.pi + L)
 
         _, k = self._eval(self.plan, self.pi, L)
         if k == 0:
@@ -1241,6 +1275,7 @@ class Controller:
                 best, bp, bi = v, c, 0
         self.plan = bp
         self.pi = bi
+        self.repicked = None    # a new use of a plan, even of a candidate used in an earlier cycle
 
     def _patch_drift(self, key, st):
         """A ferry drifted while sailing: sail again from where it is now, keep the rest of the plan."""
@@ -1267,6 +1302,7 @@ class Controller:
         m = self.m
         self.plan = None
         self.pi = 0
+        self.repicked = None
         feas = m.feasible(key)
         if not feas:
             return
@@ -1278,8 +1314,12 @@ class Controller:
         cont = self._V(L - lb_one - RESET_STEPS)
         if allp:
             cont = max(cont, m.G + self._V(L - lb_all))
-        ub = sum(m.rmean[p] for p in feas) + cont
-        if ub <= self._V(L - RESET_STEPS):
+        rsum = sum(m.rmean[p] for p in feas)
+        ub = rsum + cont
+        # skip only with a margin: ub and _eval add the same numbers in different orders, and with very large
+        # rewards the rounding can differ (2**53 + 1 + 1 is 2**53, but 2**53 + (1 + 1) is not)
+        tol = 1e-9 * (1.0 + rsum + m.G + self.V0[self.H])
+        if ub < self._V(L - RESET_STEPS) - tol:
             return
         self.plan = self._pick(key, L, feas)
         self.pi = 0

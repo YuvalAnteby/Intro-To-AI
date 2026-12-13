@@ -36,7 +36,8 @@ How it works:
 import heapq
 import math
 import time
-from collections import deque
+from array import array
+from collections import OrderedDict, deque
 
 id = ["212152896"]
 
@@ -51,7 +52,7 @@ MAX_NODES = 250000    # nodes one search may store (memory)
 REPICK_SHARE = 0.05  # share of the time limit for building candidates in picks after failed attempts
 SWITCH_GAIN = 0.03  # after a failed attempt, switch only to a plan worth this much more (relative)
 PMIN = 1e-12        # success probabilities below this are planned as 0 (their moments would overflow)
-R_EXACT = 8         # with at most this many spare steps, the chance of finishing in time is computed exactly
+LAW_CACHE = 256     # laws of plans (see _Plan.law) kept besides those of the constructor's candidates
 
 
 # ---------------------------------------------------------------------------------------- model
@@ -885,105 +886,92 @@ class _Step:
 
 
 class _Plan:
-    """A list of steps with prefix sums of their expected durations, variances and survival, and of the logs and
-    powers of the chance that a step resolves at its first attempt (for the exact law with few spare steps)."""
+    """A list of steps with prefix sums of their expected durations and of their log survival, and, per start
+    position, the exact law of the failures up to each delivery (see law)."""
 
     def __init__(self, steps, rmean):
         self.steps = steps
         m = [0.0]
-        v = [0.0]
         ls = [0.0]
-        lp = [0.0]
-        px = [[0.0] for _ in range(R_EXACT)]
         dels = []
         for i, st in enumerate(steps):
             m.append(m[-1] + st.mean)
-            v.append(v[-1] + st.var)
             ls.append(ls[-1] + (math.log(st.surv) if st.surv > 0 else -50.0))
-            # each step's attempt count is geometric with mean 1/p, where p is the chance to resolve per attempt
-            p = 1.0 / st.mean
-            lp.append(lp[-1] + math.log(p))
-            x = 1.0 - p
-            xk = 1.0
-            for k in range(R_EXACT):
-                xk *= x
-                px[k].append(px[k][-1] + xk)
             if st.pkg >= 0:
                 dels.append((i, rmean[st.pkg], st.goal))
-        self.m, self.v, self.ls, self.lp, self.px, self.dels = m, v, ls, lp, px, dels
+        self.m, self.ls, self.dels = m, ls, dels
         self.full = bool(dels) and dels[-1][2]
-        self.cc = {}    # (a, b) -> chances that steps a..b-1 resolve in time, see ptime
+        self.laws = {}      # start a -> (L, rows, fin), see law
+        self.kept = False   # the constructor's candidates keep their laws (the others are in an LRU cache)
 
-    def mv(self, a, b):
-        """Mean and variance of the attempts of steps a..b-1. A difference of prefix sums loses the small terms
-        when a step before a is huge (a variance of 1e18 absorbs later variances of 2), so then sum directly."""
+    def mean(self, a, b):
+        """Expected attempts of steps a..b-1. A difference of prefix sums loses the small terms when a step before
+        a is huge (a mean of 1e12 absorbs later means of 2), so then sum directly."""
         mu = self.m[b] - self.m[a]
-        var = self.v[b] - self.v[a]
-        if mu < 1e-6 * self.m[b] or var < 1e-6 * self.v[b]:
-            st = self.steps
-            mu = math.fsum(st[k].mean for k in range(a, b))
-            var = math.fsum(st[k].var for k in range(a, b))
-        return mu, var
+        if mu < 1e-6 * self.m[b]:
+            mu = math.fsum(self.steps[k].mean for k in range(a, b))
+        return mu
 
-    def _table(self, a, b, mv):
-        """The cached law of the total failures F of steps a..b-1 (each step's failures before it resolves are
-        geometric): [ex, cum, lt, kd, d, tot]. ex[r] = P(F <= r) for r = 0..R_EXACT, exact: P(F = t) = prod(p) *
-        h_t(x) with x = 1 - p and h_t the complete homogeneous symmetric polynomial, and t * h_t =
-        sum_{q=1..t} p_q * h_{t-q} with the power sums p_q = sum x**q (Newton's identities; every term is >= 0).
-        cum[r] = P(N <= r) for the negative binomial N with the mean mf and variance vf of F (N = F if all steps
-        have the same p, and N is exact for one step), extended on demand by ptime: P(N = 0) = (mf/vf)**k with
-        k = mf**2/(vf - mf), and P(N = t+1)/P(N = t) = (kd + t*d)/(t+1) with d = (vf - mf)/vf, kd = k*d = mf**2/vf
-        (the Poisson law when vf = mf). lt is log P(N = len(cum) - 1), tot the running sum without the cap at 1."""
-        ps = [self.px[k][b] - self.px[k][a] for k in range(R_EXACT)]
-        e = math.exp(self.lp[b] - self.lp[a])
-        h = [1.0]
-        tot = 1.0
-        ex = [min(1.0, e)]
-        for t in range(1, R_EXACT + 1):
-            ht = sum(ps[q - 1] * h[t - q] for q in range(1, t + 1)) / t
-            h.append(ht)
-            tot += ht
-            ex.append(min(1.0, e * tot))
-        mu, vf = mv if mv is not None else self.mv(a, b)
-        mf = mu - (b - a)
-        if mf <= 1e-12:
-            tab = [ex, None, 0.0, 0.0, 0.0, 1.0]       # (almost) no failures expected: N = 0
-        else:
-            vf = max(vf, mf)
-            d = (vf - mf) / vf
-            kd = mf * mf / vf
-            lt = (mf * mf / (vf - mf)) * math.log1p(-d) if d > 1e-12 else -kd
-            tot = math.exp(lt)
-            tab = [ex, [min(1.0, tot)], lt, kd, d, tot]
-        self.cc[(a, b)] = tab
-        return tab
+    def law(self, a, L):
+        """From step a with L steps left: rows (j, reward, goal, mu, sv, cdf) for the deliveries j >= a with
+        j - a + 1 <= L, and fin = cdf of the last step (None if it is more than L steps away). mu is the expected
+        number of attempts of steps a..j (summed between deliveries, so each step is re-summed at most once), sv the
+        chance that no truck dies in them, and cdf[r] the exact chance that they have at most r failures in all,
+        for r = 0..L - (j - a + 1) (stored up to the first value >= 1; later values are 1). Each step's failures
+        before it resolves are geometric, P(F_k = t) = p x**t with p = 1/mean, x = 1 - p, so the law of the sum
+        after one more step is g[t] = p f[t] + x g[t-1], exact up to any truncation (every term is >= 0).
+        Computed once per (a, L or more) and cached in self.laws. Cost O((number of steps) * L)."""
+        got = self.laws.get(a)
+        if got is not None and got[0] >= L:
+            return got
+        steps = self.steps
+        n = len(steps)
+        f = [1.0] + [0.0] * L       # law of the failures so far (index = failures); only f[:L - c + 1] is used
+        rows = []
+        fin = None
+        mu = 0.0
+        prev = a
+        ls0 = self.ls[a]
+        dels = self.dels
+        di = 0
+        while di < len(dels) and dels[di][0] < a:
+            di += 1
+        for k in range(a, min(n, a + L)):
+            m = L - (k - a)         # failures 0..m-1 still fit after this step
+            st = steps[k]
+            p = 1.0 / st.mean
+            x = 1.0 - p
+            if x > 0.0:
+                g = [0.0] * m
+                acc = 0.0
+                for t in range(m):
+                    acc = p * f[t] + x * acc
+                    g[t] = acc
+                f = g
+            if st.pkg >= 0 or k == n - 1:
+                cdf = array("d")
+                tot = 0.0
+                for t in range(m):
+                    tot += f[t]
+                    cdf.append(tot)
+                    if tot >= 1.0:
+                        break
+                if st.pkg >= 0:
+                    mu += self.mean(prev, k + 1)
+                    prev = k + 1
+                    sv = math.exp(self.ls[k + 1] - ls0)
+                    rows.append((k, dels[di][1], st.goal, mu, sv, cdf))
+                    di += 1
+                if k == n - 1:
+                    fin = cdf
+        got = (L, rows, fin)
+        self.laws[a] = got
+        return got
 
-    def ptime(self, a, b, L, mv=None):
-        """Chance that steps a..b-1 all resolve within L attempts (mv: their mean and variance, if known). 0 if
-        there are more steps than L; exact with r = L - (b - a) <= R_EXACT spare steps. With more spare steps, the
-        negative binomial approximation of _table, but never below the exact chance with R_EXACT spare steps (which
-        the true chance exceeds). So the result never falls when L grows."""
-        n = b - a
-        if n > L:
-            return 0.0
-        r = L - n
-        tab = self.cc.get((a, b))
-        if tab is None:
-            tab = self._table(a, b, mv)
-        ex = tab[0]
-        if r <= R_EXACT:
-            return ex[r]
-        cum = tab[1]
-        if cum is None:
-            return 1.0
-        if len(cum) <= r:
-            lt, kd, d, tot = tab[2], tab[3], tab[4], tab[5]
-            for t in range(len(cum) - 1, r):
-                lt += math.log((kd + t * d) / (t + 1))
-                tot += math.exp(lt)
-                cum.append(min(1.0, tot))
-            tab[2], tab[5] = lt, tot
-        return max(ex[R_EXACT], cum[r])
+
+def _cdf(cdf, r):
+    """cdf[r] of a stored law (values past the stored part are 1), capped at 1."""
+    return min(1.0, cdf[r]) if r < len(cdf) else 1.0
 
 
 # ---------------------------------------------------------------------------------------- controller
@@ -1005,6 +993,7 @@ class Controller:
         self.errors = 0
         self.checked = False    # whether the current use of the plan has had its first re-pick check
         self.rp_time = 0.0      # seconds spent in picks after failed attempts
+        self.lru = OrderedDict()  # (plan, start) of the laws kept by _law, least recently used first
         try:
             self.m = _Model(game)
             self.K0 = self.m.key_of(game.initial_state)
@@ -1129,6 +1118,9 @@ class Controller:
                     S.append(best[1])
                     cands.append(best[2])
         self.cands = cands
+        for c in cands:
+            c.kept = True
+            c.law(0, self.H)        # once for every L <= H of the value table
         self._compute_V0()
 
     def _rate(self, pl):
@@ -1159,11 +1151,36 @@ class Controller:
         if i >= self.H:
             return V0[self.H]
         f = x - i
-        return V0[i] * (1.0 - f) + V0[i + 1] * f
+        a = V0[i]
+        if f <= 0.0:
+            return a        # (V0[i+1] may not be computed yet in _compute_V0)
+        # V0[i] + f * (V0[i+1] - V0[i]), kept <= V0[i+1]: non-decreasing in x even in floating point (V0 is), and
+        # exact where V0 is flat (the form V0[i] * (1 - f) + V0[i+1] * f is neither)
+        b = V0[i + 1]
+        return min(b, a + f * (b - a))
+
+    def _law(self, pl, i, L):
+        """pl.law(i, L). Laws take O(deliveries * L) memory each, so apart from those of the constructor's
+        candidates from step 0, they are kept in an LRU cache of LAW_CACHE entries."""
+        if pl.kept and i == 0:
+            return pl.law(0, L)
+        got = pl.law(i, L)
+        k = (pl, i)             # (the module's name id is the student ID, so the plan object itself is the key)
+        self.lru[k] = None
+        self.lru.move_to_end(k)
+        while len(self.lru) > LAW_CACHE:
+            (p0, i0), _ = self.lru.popitem(last=False)
+            if not (p0.kept and i0 == 0):
+                p0.laws.pop(i0, None)
+        return got
 
     def _pfin(self, pl, i, L):
-        """Chance that plan pl finishes from step i within L steps (see _Plan.ptime)."""
-        return pl.ptime(i, len(pl.steps), L)
+        """Exact chance that the attempts of plan pl from step i all resolve within L steps."""
+        n = len(pl.steps) - i
+        if n > L:
+            return 0.0
+        fin = self._law(pl, i, L)[2]
+        return _cdf(fin, L - n)
 
     def _eval(self, pl, i, L):
         """Value of following plan pl from step i with L steps left, stopping after the best number
@@ -1172,23 +1189,15 @@ class Controller:
         bestk = 0
         acc = 0.0
         k = 0
-        l0 = pl.ls[i]
         G = self.m.G
-        # the moments of steps i..j are summed segment by segment (between deliveries), so a direct re-sum in
-        # mv touches every step at most once per call
-        prev = i
-        mu = var = 0.0
-        for j, r, isgoal in pl.dels:
-            if j < i:
-                continue
+        # a delivery more than L steps away has chance 0, and so has every later one: they cannot beat the
+        # options before them, so the law lists only the deliveries within L steps
+        for j, r, isgoal, mu, sv, cdf in self._law(pl, i, L)[1]:
+            c = j - i + 1
+            if c > L:
+                break
             k += 1
-            dm, dv = pl.mv(prev, j + 1)
-            mu += dm
-            var += dv
-            prev = j + 1
-            # 0 if more steps than L (each takes at least one turn), exact with few spare steps, else approximated
-            pf = pl.ptime(i, j + 1, L, (mu, var))
-            sv = math.exp(pl.ls[j + 1] - l0)
+            pf = _cdf(cdf, L - c)      # exact chance that steps i..j resolve within L attempts
             wt = sv + PSI * (1.0 - sv)
             acc += r * pf * wt
             if isgoal:
@@ -1311,12 +1320,12 @@ class Controller:
             if first or failed:
                 feas = m.feasible(key)
                 if feas:
-                    if first:
-                        alt = self._pick(key, L, feas)
-                    else:
+                    if failed:
                         t = time.perf_counter()
                         alt = self._pick(key, L, feas, cap=REPICK_SHARE * self.limit - self.rp_time)
                         self.rp_time += time.perf_counter() - t
+                    else:
+                        alt = self._pick(key, L, feas)
                     if alt is not None:
                         v_new, _ = self._eval(alt, 0, L)
                         if v_new > v_old + 1e-6 + (0.0 if first else SWITCH_GAIN * v_old):

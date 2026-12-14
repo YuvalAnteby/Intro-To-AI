@@ -355,16 +355,18 @@ class _Model:
         return self.row(t, c, key[self.FO + c - self.n] if c >= self.n else -1, zero)
 
     def helper(self, key, p, t):
-        """Could a truck other than t carry package p to its destination: room for p, a usable action cost, a
-        chance to survive a DRIVE (a rescue needs at least one: t cannot die at p's destination), and a finite
-        travel cost from where it stands in key (ferries included)? Whether it is alive is not checked (see the
-        proof, D.6). Only the survival credit of _eval uses this (a heuristic)."""
+        """The rescue chance of package p if truck t dies: the largest chance to survive one DRIVE (sdrive) of a
+        truck u other than t with room for p, a usable action cost and a finite travel cost from where it stands in
+        key to p's destination (ferries included); 0.0 if there is none. A rescue needs at least one DRIVE or BOARD
+        unless t dies where p is due (proof, D.6), so this is an estimate. Whether u is alive is not checked (see
+        the proof, D.6). Only the survival credit of _eval uses this (a heuristic)."""
         g = self.goal[p]
+        best = 0.0
         for u in range(self.T):
-            if (u != t and self.cap[u] >= self.w[p] and self.cact[u] < INF and self.cdrive[u] < INF
+            if (u != t and self.sdrive[u] > best and self.cap[u] >= self.w[p] and self.cact[u] < INF
                     and self.trow(key, u)[g] < INF):
-                return True
-        return False
+                best = self.sdrive[u]
+        return best
 
     def inside(self, key, t):
         """The packages inside truck t in key."""
@@ -937,12 +939,12 @@ class _Model:
 
 
 class _Step:
-    """One engine action of a plan. helper, for a delivery, is _Model.helper of the delivering truck in the key
-    before it; tk is the acting truck (-1 for a SAIL), and carry, for a step a truck can die in, the packages in that
-    truck. helper, tk and carry are used only by the survival credit of _eval (a heuristic)."""
+    """One engine action of a plan. helper, for a delivery, is _Model.helper (a rescue chance) of the delivering truck
+    in the key before it; tk is the acting truck (-1 for a SAIL), and carry, for a step a truck can die in, the
+    packages in that truck. helper, tk and carry are used only by the survival credit of _eval (a heuristic)."""
     __slots__ = ("action", "before", "after", "mean", "var", "surv", "pkg", "goal", "sail", "helper", "tk", "carry")
 
-    def __init__(self, action, before, after, mean, var, surv, pkg, goal, sail, helper=True, tk=-1, carry=()):
+    def __init__(self, action, before, after, mean, var, surv, pkg, goal, sail, helper=1.0, tk=-1, carry=()):
         self.action = action
         self.before = before
         self.after = after
@@ -986,35 +988,36 @@ class _Plan:
         return mu
 
     def rescue(self, q):
-        """The rescue flag (see law) of the first delivery of package q from step 0; False if there is none."""
+        """The rescue chance (see law) of the first delivery of package q from step 0; 0.0 if there is none."""
         rtk, rpk = set(), set()
         for st in self.steps:
             if st.surv < 1.0:
                 rtk.add(st.tk)
                 rpk.update(st.carry)
             if st.pkg == q:
-                return st.helper or (st.tk not in rtk and q not in rpk)
+                return 1.0 if st.tk not in rtk and q not in rpk else st.helper
             if st.goal:
                 rtk, rpk = set(), set()
-        return False
+        return 0.0
 
     def law(self, a, L):
         """From step a with L steps left: rows (j, reward, goal, mu, sv, lsv, rescue, allrescue, cdf) for the
         deliveries j >= a with j - a + 1 <= L, and fin = cdf of the last step (None if it is more than L steps away).
         mu is the expected number of attempts of steps a..j (summed between deliveries, so each step is re-summed at
-        most once), sv the chance that no truck dies in them and lsv its logarithm. rescue is True if the step's
-        helper flag is set (see _Step), or if no step a..j can kill the delivering truck or a truck with the package
-        inside; allrescue if rescue holds for every delivery from a (or from the last goal step before j) to j.
+        most once), sv the chance that no truck dies in them and lsv its logarithm. rescue is 1.0 if no step a..j
+        can kill the delivering truck or a truck with the package inside, and else the step's helper value (a
+        rescue chance, see _Step); allrescue is the least rescue of the deliveries from a (or from the last goal
+        step before j) to j. The cost includes O(P) per step that can kill, for the packages inside its truck.
         cdf[r] is 2**LAW_SHIFT times the exact chance that they have at most r failures in all, for
         r = 0..L - (j - a + 1) (stored up to the first value >= LAW_ONE; later values are LAW_ONE). The factor
         2**LAW_SHIFT is exact and keeps chances down to 2**-2022 normal doubles. Each step's failures before it
         resolves are geometric, P(F_k = t) = p x**t with p = 1/mean, x = 1 - p, so the law of the sum after one
         more step is g[t] = p f[t] + x g[t-1], exact up to any truncation (every term is >= 0).
-        Computed once per (a, L or more) and cached in self.laws. Cost O(log D + min(n - a, L) * L) for D
-        deliveries and n steps. words is the memory it holds, counted in 8-byte words: two per stored number,
-        WORDS_ROW per row (the tuple, its numbers and the array header), and 2 WORDS_ROW for the law itself and its
-        entry in the LRU cache of the controller. I measured at most 0.7 of this with tracemalloc on my own plans
-        (the law alone, without CPython's shared free list of floats)."""
+        Computed once per (a, L or more) and cached in self.laws. Cost O(log D + min(n - a, L) * (L + P)) for D
+        deliveries, n steps and P packages. words is the memory it holds, counted in 8-byte words: two per stored
+        number, WORDS_ROW per row (the tuple, its numbers and the array header), and 2 WORDS_ROW for the law itself
+        and its entry in the LRU cache of the controller. I measured at most 0.7 of this with tracemalloc on my own
+        plans (the law alone, without CPython's shared free list of floats)."""
         got = self.laws.get(a)
         if got is not None and got[0] >= L:
             return got
@@ -1030,7 +1033,7 @@ class _Plan:
         dels = self.dels
         di = bisect_left(self.dpos, a)      # the first delivery at or after a
         words = 2 * WORDS_ROW
-        allh = True
+        allh = 1.0
         rtk, rpk = set(), set()     # trucks that might have died since a (or the last goal), packages inside them
         for k in range(a, min(n, a + L)):
             m = L - (k - a)         # failures 0..m-1 still fit after this step
@@ -1060,12 +1063,12 @@ class _Plan:
                     prev = k + 1
                     lsv = self.ls[k + 1] - ls0
                     # a death up to here can stop this delivery only if it hit the delivering truck or a truck
-                    # that carried the package; only then does it need a possible rescuer (helper) for the credit
-                    hx = st.helper or (st.tk not in rtk and st.pkg not in rpk)
-                    allh = allh and hx
+                    # that carried the package; only then does the credit depend on a rescuer (helper)
+                    hx = 1.0 if st.tk not in rtk and st.pkg not in rpk else st.helper
+                    allh = min(allh, hx)
                     rows.append((k, dels[di][1], st.goal, mu, math.exp(lsv), lsv, hx, allh, cdf))
                     if st.goal:
-                        allh = True     # the world is back at the start, trucks alive: only later ones count
+                        allh = 1.0      # the world is back at the start, trucks alive: only later ones count
                         rtk, rpk = set(), set()
                     di += 1
                 if k == n - 1:
@@ -1082,11 +1085,12 @@ def _cdf(cdf, r):
     return min(LAW_ONE, cdf[r]) if r < len(cdf) else LAW_ONE
 
 
-def _weight(sv, lsv, credit):
-    """frexp of the survival weight of _eval: sv + PSI (1 - sv) with the credit, else sv = exp(lsv), also when that
-    is below the range of doubles."""
-    if credit:
-        return math.frexp(sv + PSI * (1.0 - sv))
+def _weight(sv, lsv, rho):
+    """frexp of the survival weight of _eval: sv + PSI rho (1 - sv) with a rescue chance rho > 0, else sv = exp(lsv),
+    also when that is below the range of doubles. (With rho > 0 the weight is a normal double: rho > 2**-55 PMIN,
+    and 1 - sv is 0 or at least 2**-53.)"""
+    if rho > 0.0:
+        return math.frexp(sv + PSI * rho * (1.0 - sv))
     if lsv > -700.0:
         return math.frexp(sv)
     e = math.floor(lsv / LN2) + 1       # lsv - e ln 2 lies in [-ln 2, 0), so the mantissa in [0.5, 1)
@@ -1266,7 +1270,7 @@ class Controller:
 
     def _gscore(self, q, pl):
         """Greedy score of package q with its plan pl: expected reward per step, with the survival weight of _eval
-        (the credit only with the rescue flag of q's delivery; the steps left are not known here), formed by _term
+        (the credit scaled by the rescue chance of q's delivery; the steps left are not known here), formed by _term
         so that a survival below 2**-1022 does not make it 0."""
         ls = pl.ls[-1]
         return _term(self.m.rmean[q], LAW_ONE, _weight(math.exp(ls), ls, pl.rescue(q))) / max(pl.m[-1], 1e-9)
@@ -1339,15 +1343,15 @@ class Controller:
                 break
             k += 1
             pf = _cdf(cdf, L - c)      # 2**LAW_SHIFT times the exact chance that steps i..j resolve in L attempts
-            # weight of the reward: the chance sv that no truck dies, and, heuristically, PSI of the rest, which
-            # other trucks might still deliver. That needs, if a death up to here could stop this delivery, another
-            # truck able to carry the package to its destination (hp), and at least RESCUE_STEPS more plan steps (a
-            # RESCUE, and the move that killed the truck done again); otherwise there is no such credit. The goal
-            # needs every delivery up to it, so its reward gets the credit only if all of them have hp (allh)
+            # weight of the reward: the chance sv that no truck dies, and, heuristically, PSI rho of the rest, which
+            # other trucks might still deliver. rho is 1 if no death up to here could stop this delivery, and else
+            # the rescue chance hp of another truck able to carry the package to its destination; the credit also
+            # needs at least RESCUE_STEPS more plan steps (a RESCUE, and the move that killed the truck done again).
+            # The goal needs every delivery up to it, so its reward gets the least rho of them (allh)
             spare = L - c >= RESCUE_STEPS
-            acc += _term(r, pf, _weight(sv, lsv, hp and spare))
+            acc += _term(r, pf, _weight(sv, lsv, hp if spare else 0.0))
             if isgoal:
-                acc += _term(G, pf, _weight(sv, lsv, allh and spare))
+                acc += _term(G, pf, _weight(sv, lsv, allh if spare else 0.0))
                 val = acc + self._V(L - mu)
             else:
                 val = acc + self._V(L - mu - RESET_STEPS)

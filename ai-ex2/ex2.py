@@ -60,6 +60,9 @@ LAW_WORDS = 2000000  # and at most this many 8-byte words of them (see _Plan.law
 WORDS_ROW = 40      # words counted for one row of a law besides its numbers (an over-estimate, see _Plan.law)
 VAL_MAX = 2.0 ** 1000  # rewards are scaled (by a power of 2) so that 2 (H + 1) (sum of means + G) stays below this
 TINY = 2.0 ** -1022   # the smallest normal double: no positive mean reward is scaled below it
+LAW_SHIFT = 1000    # laws of failures are computed times 2**LAW_SHIFT, so chances down to 2**-2022 stay normal
+LAW_ONE = 2.0 ** LAW_SHIFT
+LN2 = math.log(2.0)
 
 
 # ---------------------------------------------------------------------------------------- model
@@ -967,12 +970,14 @@ class _Plan:
         return mu
 
     def law(self, a, L):
-        """From step a with L steps left: rows (j, reward, goal, mu, sv, helper, cdf) for the deliveries j >= a
-        with j - a + 1 <= L, and fin = cdf of the last step (None if it is more than L steps away). mu is the expected
-        number of attempts of steps a..j (summed between deliveries, so each step is re-summed at most once), sv the
-        chance that no truck dies in them, helper the step's flag (see _Step), and cdf[r] the exact chance that they
-        have at most r failures in all,
-        for r = 0..L - (j - a + 1) (stored up to the first value >= 1; later values are 1). Each step's failures
+        """From step a with L steps left: rows (j, reward, goal, mu, sv, lsv, helper, allhelp, cdf) for the
+        deliveries j >= a with j - a + 1 <= L, and fin = cdf of the last step (None if it is more than L steps away).
+        mu is the expected number of attempts of steps a..j (summed between deliveries, so each step is re-summed at
+        most once), sv the chance that no truck dies in them and lsv its logarithm, helper the step's flag (see
+        _Step), allhelp whether every delivery from a (or from the last goal step before j) to j has the flag, and
+        cdf[r] 2**LAW_SHIFT times the exact chance that they have at most r failures in all,
+        for r = 0..L - (j - a + 1) (stored up to the first value >= LAW_ONE; later values are LAW_ONE). The factor
+        2**LAW_SHIFT is exact and keeps chances down to 2**-2022 normal doubles. Each step's failures
         before it resolves are geometric, P(F_k = t) = p x**t with p = 1/mean, x = 1 - p, so the law of the sum
         after one more step is g[t] = p f[t] + x g[t-1], exact up to any truncation (every term is >= 0).
         Computed once per (a, L or more) and cached in self.laws. Cost O(log D + min(n - a, L) * L) for D
@@ -985,7 +990,8 @@ class _Plan:
             return got
         steps = self.steps
         n = len(steps)
-        f = [1.0] + [0.0] * L       # law of the failures so far (index = failures); only f[:L - c + 1] is used
+        f = [LAW_ONE] + [0.0] * L   # law of the failures so far (index = failures), times 2**LAW_SHIFT; only
+        #                             f[:L - c + 1] is used
         rows = []
         fin = None
         mu = 0.0
@@ -994,6 +1000,7 @@ class _Plan:
         dels = self.dels
         di = bisect_left(self.dpos, a)      # the first delivery at or after a
         words = 2 * WORDS_ROW
+        allh = True
         for k in range(a, min(n, a + L)):
             m = L - (k - a)         # failures 0..m-1 still fit after this step
             st = steps[k]
@@ -1012,13 +1019,16 @@ class _Plan:
                 for t in range(m):
                     tot += f[t]
                     cdf.append(tot)
-                    if tot >= 1.0:
+                    if tot >= LAW_ONE:
                         break
                 if st.pkg >= 0:
                     mu += self.mean(prev, k + 1)
                     prev = k + 1
-                    sv = math.exp(self.ls[k + 1] - ls0)
-                    rows.append((k, dels[di][1], st.goal, mu, sv, st.helper, cdf))
+                    lsv = self.ls[k + 1] - ls0
+                    allh = allh and st.helper
+                    rows.append((k, dels[di][1], st.goal, mu, math.exp(lsv), lsv, st.helper, allh, cdf))
+                    if st.goal:
+                        allh = True     # the world is back at the start: the next goal needs only later ones
                     di += 1
                 if k == n - 1:
                     fin = cdf
@@ -1029,8 +1039,28 @@ class _Plan:
 
 
 def _cdf(cdf, r):
-    """cdf[r] of a stored law (values past the stored part are 1), capped at 1."""
-    return min(1.0, cdf[r]) if r < len(cdf) else 1.0
+    """cdf[r] of a stored law (values past the stored part are LAW_ONE), capped at LAW_ONE: 2**LAW_SHIFT times
+    the chance."""
+    return min(LAW_ONE, cdf[r]) if r < len(cdf) else LAW_ONE
+
+
+def _weight(sv, lsv, credit):
+    """frexp of the survival weight of _eval: sv + PSI (1 - sv) with the credit, else sv = exp(lsv), also when that
+    is below the range of doubles."""
+    if credit:
+        return math.frexp(sv + PSI * (1.0 - sv))
+    if lsv > -700.0:
+        return math.frexp(sv)
+    e = math.floor(lsv / LN2) + 1       # lsv - e ln 2 lies in [-ln 2, 0), so the mantissa in [0.5, 1)
+    return math.exp(lsv - e * LN2), e
+
+
+def _term(r, pf, w):
+    """r * (pf / 2**LAW_SHIFT) * w for w = (mantissa, exponent), rounded as in r * chance * w with an unbounded
+    exponent range and then once more to a double: equal to r * chance * w whenever all of them are normal."""
+    rm, re = math.frexp(r)
+    pm, pe = math.frexp(pf)
+    return math.ldexp(rm * pm * w[0], re + pe + w[1] - LAW_SHIFT)
 
 
 # ---------------------------------------------------------------------------------------- controller
@@ -1039,14 +1069,14 @@ class Controller:
     def __init__(self, game):
         self._t0 = time.perf_counter()
         self.game = game
-        self.H = int(game.horizon)
-        self.limit = 0.5 * self.H + 20.0
+        self.H = 0
+        self.limit = 20.0
         self.m = None
         self.plan = None
         self.pi = 0
         self.last = None
         self.cache = {}
-        self.V0 = [0.0] * (self.H + 2)
+        self.V0 = [0.0]
         self.cands = []
         self.bugs = 0
         self.errors = 0
@@ -1054,7 +1084,12 @@ class Controller:
         self.rp_time = 0.0      # seconds spent in picks after failed attempts
         self.lru = OrderedDict()  # (plan, start) -> words of the laws kept by _law, least recently used first
         self.lru_words = 0
+        # everything above has a fixed size; what depends on the problem is built here, and any failure (also
+        # a horizon too large for a list or a float) leaves self.m = None, so that the controller only resets
         try:
+            self.H = int(game.horizon)
+            self.limit = 0.5 * self.H + 20.0
+            self.V0 = [0.0] * (self.H + 2)
             self.m = _Model(game)
             self.K0 = self.m.key_of(game.initial_state)
             self._prepare()
@@ -1129,8 +1164,11 @@ class Controller:
                     if pl is None:
                         continue
                     if by_rate:
+                        # expected reward per step, with the survival weight of _eval (the credit only if
+                        # another truck could carry q; the steps left are not known here)
                         sv = math.exp(pl.ls[-1])
-                        score = m.rmean[q] * (sv + PSI * (1.0 - sv)) / max(pl.m[-1], 1e-9)
+                        hq = any(st.pkg == q and st.helper for st in pl.steps)
+                        score = m.rmean[q] * (sv + PSI * (1.0 - sv) if hq else sv) / max(pl.m[-1], 1e-9)
                     else:
                         score = -pl.m[-1]
                     if best is None or score > best[0]:
@@ -1241,7 +1279,7 @@ class Controller:
         if n > L:
             return 0.0
         fin = self._law(pl, i, L)[2]
-        return _cdf(fin, L - n)
+        return math.ldexp(_cdf(fin, L - n), -LAW_SHIFT)
 
     def _eval(self, pl, i, L):
         """Value of following plan pl from step i with L steps left, stopping after the best number
@@ -1254,20 +1292,21 @@ class Controller:
         eps = 1e-9 * self.m.unit    # the tie tolerance, 1e-9 of the problem's reward unit
         # a delivery more than L steps away has chance 0, and so has every later one: they cannot beat the
         # options before them, so the law lists only the deliveries within L steps
-        for j, r, isgoal, mu, sv, hp, cdf in self._law(pl, i, L)[1]:
+        for j, r, isgoal, mu, sv, lsv, hp, allh, cdf in self._law(pl, i, L)[1]:
             c = j - i + 1
             if c > L:
                 break
             k += 1
-            pf = _cdf(cdf, L - c)      # exact chance that steps i..j resolve within L attempts
+            pf = _cdf(cdf, L - c)      # 2**LAW_SHIFT times the exact chance that steps i..j resolve in L attempts
             # weight of the reward: the chance sv that no truck dies, and, heuristically, PSI of the rest, which
             # other trucks might still deliver. That needs another truck able to carry the package to its
             # destination (hp), and at least RESCUE_STEPS more plan steps (a RESCUE, and the move that killed the
-            # truck done again); otherwise there is no such credit
-            wt = sv + PSI * (1.0 - sv) if hp and L - c >= RESCUE_STEPS else sv
-            acc += r * pf * wt
+            # truck done again); otherwise there is no such credit. The goal needs every delivery up to it, so its
+            # reward gets the credit only if every one of them could be rescued (allh)
+            spare = L - c >= RESCUE_STEPS
+            acc += _term(r, pf, _weight(sv, lsv, hp and spare))
             if isgoal:
-                acc += G * pf * wt
+                acc += _term(G, pf, _weight(sv, lsv, allh and spare))
                 val = acc + self._V(L - mu)
             else:
                 val = acc + self._V(L - mu - RESET_STEPS)

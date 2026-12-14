@@ -355,14 +355,22 @@ class _Model:
         return self.row(t, c, key[self.FO + c - self.n] if c >= self.n else -1, zero)
 
     def helper(self, key, p, t):
-        """Could a truck other than t carry package p to its destination: room for p, a usable action cost, and a
-        finite travel cost from where it stands in key (ferries included)? Whether it is alive is not checked (see
-        the proof, D.6). Only the survival credit of _eval uses this (a heuristic)."""
+        """Could a truck other than t carry package p to its destination: room for p, a usable action cost, a
+        chance to survive a DRIVE (a rescue needs at least one: t cannot die at p's destination), and a finite
+        travel cost from where it stands in key (ferries included)? Whether it is alive is not checked (see the
+        proof, D.6). Only the survival credit of _eval uses this (a heuristic)."""
         g = self.goal[p]
         for u in range(self.T):
-            if u != t and self.cap[u] >= self.w[p] and self.cact[u] < INF and self.trow(key, u)[g] < INF:
+            if (u != t and self.cap[u] >= self.w[p] and self.cact[u] < INF and self.cdrive[u] < INF
+                    and self.trow(key, u)[g] < INF):
                 return True
         return False
+
+    def inside(self, key, t):
+        """The packages inside truck t in key."""
+        c = self.n + t
+        PO = self.PO
+        return tuple(p for p in range(self.P) if key[PO + p] == c)
 
     def feasible(self, key):
         """Undelivered packages that some live truck can still bring to their destination."""
@@ -873,7 +881,8 @@ class _Model:
                     before = tuple(cur)
                     cur[t] = u
                     steps.append(_Step("DRIVE{%d,%d,%d}" % (tids[t], v, u), before, tuple(cur),
-                                       self.mdrive[t], self.vdrive[t], self.sdrive[t], -1, False, None))
+                                       self.mdrive[t], self.vdrive[t], self.sdrive[t], -1, False, None,
+                                       True, t, self.inside(before, t)))
                     v = u
             elif kind == "L" or kind == "R":
                 if kind == "L":
@@ -884,7 +893,8 @@ class _Model:
                     act = "RESCUE{%d,%d,%d}" % (pids[p], tids[d], tids[t])
                 before = tuple(cur)
                 cur[PO + p] = n + t
-                steps.append(_Step(act, before, tuple(cur), self.mact[t], self.vact[t], 1.0, -1, False, None))
+                steps.append(_Step(act, before, tuple(cur), self.mact[t], self.vact[t], 1.0, -1, False, None,
+                                   True, t))
             elif kind == "U":
                 _, p, t = a
                 before = tuple(cur)
@@ -894,25 +904,28 @@ class _Model:
                     cur[PO + p] = -1
                     hp = self.helper(before, p, t)
                     if all(cur[PO + q] < 0 for q in range(P)):
-                        steps.append(_Step(act, before, K0, self.mact[t], self.vact[t], 1.0, p, True, None, hp))
+                        steps.append(_Step(act, before, K0, self.mact[t], self.vact[t], 1.0, p, True, None, hp, t))
                         cur = list(K0)
                         break
-                    steps.append(_Step(act, before, tuple(cur), self.mact[t], self.vact[t], 1.0, p, False, None, hp))
+                    steps.append(_Step(act, before, tuple(cur), self.mact[t], self.vact[t], 1.0, p, False, None, hp,
+                                       t))
                 else:
                     cur[PO + p] = here
-                    steps.append(_Step(act, before, tuple(cur), self.mact[t], self.vact[t], 1.0, -1, False, None))
+                    steps.append(_Step(act, before, tuple(cur), self.mact[t], self.vact[t], 1.0, -1, False, None,
+                                       True, t))
             elif kind == "B":
                 _, t, f = a
                 before = tuple(cur)
                 cur[t] = n + f
                 steps.append(_Step("BOARD{%d,%d}" % (tids[t], fids[f]), before, tuple(cur),
-                                   self.mdrive[t], self.vdrive[t], self.sdrive[t], -1, False, None))
+                                   self.mdrive[t], self.vdrive[t], self.sdrive[t], -1, False, None,
+                                   True, t, self.inside(before, t)))
             elif kind == "E":
                 _, t, f = a
                 before = tuple(cur)
                 cur[t] = cur[FO + f]
                 steps.append(_Step("DISEMBARK{%d,%d}" % (tids[t], fids[f]), before, tuple(cur),
-                                   self.mact[t], self.vact[t], 1.0, -1, False, None))
+                                   self.mact[t], self.vact[t], 1.0, -1, False, None, True, t))
             elif kind == "S":
                 _, f, b = a
                 before = tuple(cur)
@@ -925,10 +938,11 @@ class _Model:
 
 class _Step:
     """One engine action of a plan. helper, for a delivery, is _Model.helper of the delivering truck in the key
-    before it (used only by the survival credit of _eval, a heuristic)."""
-    __slots__ = ("action", "before", "after", "mean", "var", "surv", "pkg", "goal", "sail", "helper")
+    before it; tk is the acting truck (-1 for a SAIL), and carry, for a step a truck can die in, the packages in that
+    truck. helper, tk and carry are used only by the survival credit of _eval (a heuristic)."""
+    __slots__ = ("action", "before", "after", "mean", "var", "surv", "pkg", "goal", "sail", "helper", "tk", "carry")
 
-    def __init__(self, action, before, after, mean, var, surv, pkg, goal, sail, helper=True):
+    def __init__(self, action, before, after, mean, var, surv, pkg, goal, sail, helper=True, tk=-1, carry=()):
         self.action = action
         self.before = before
         self.after = after
@@ -939,6 +953,8 @@ class _Step:
         self.goal = goal
         self.sail = sail
         self.helper = helper
+        self.tk = tk
+        self.carry = carry
 
 
 class _Plan:
@@ -969,17 +985,31 @@ class _Plan:
             mu = math.fsum(self.steps[k].mean for k in range(a, b))
         return mu
 
+    def rescue(self, q):
+        """The rescue flag (see law) of the first delivery of package q from step 0; False if there is none."""
+        rtk, rpk = set(), set()
+        for st in self.steps:
+            if st.surv < 1.0:
+                rtk.add(st.tk)
+                rpk.update(st.carry)
+            if st.pkg == q:
+                return st.helper or (st.tk not in rtk and q not in rpk)
+            if st.goal:
+                rtk, rpk = set(), set()
+        return False
+
     def law(self, a, L):
-        """From step a with L steps left: rows (j, reward, goal, mu, sv, lsv, helper, allhelp, cdf) for the
+        """From step a with L steps left: rows (j, reward, goal, mu, sv, lsv, rescue, allrescue, cdf) for the
         deliveries j >= a with j - a + 1 <= L, and fin = cdf of the last step (None if it is more than L steps away).
         mu is the expected number of attempts of steps a..j (summed between deliveries, so each step is re-summed at
-        most once), sv the chance that no truck dies in them and lsv its logarithm, helper the step's flag (see
-        _Step), allhelp whether every delivery from a (or from the last goal step before j) to j has the flag, and
-        cdf[r] 2**LAW_SHIFT times the exact chance that they have at most r failures in all,
-        for r = 0..L - (j - a + 1) (stored up to the first value >= LAW_ONE; later values are LAW_ONE). The factor
-        2**LAW_SHIFT is exact and keeps chances down to 2**-2022 normal doubles. Each step's failures
-        before it resolves are geometric, P(F_k = t) = p x**t with p = 1/mean, x = 1 - p, so the law of the sum
-        after one more step is g[t] = p f[t] + x g[t-1], exact up to any truncation (every term is >= 0).
+        most once), sv the chance that no truck dies in them and lsv its logarithm. rescue is True if the step's
+        helper flag is set (see _Step), or if no step a..j can kill the delivering truck or a truck with the package
+        inside; allrescue if rescue holds for every delivery from a (or from the last goal step before j) to j.
+        cdf[r] is 2**LAW_SHIFT times the exact chance that they have at most r failures in all, for
+        r = 0..L - (j - a + 1) (stored up to the first value >= LAW_ONE; later values are LAW_ONE). The factor
+        2**LAW_SHIFT is exact and keeps chances down to 2**-2022 normal doubles. Each step's failures before it
+        resolves are geometric, P(F_k = t) = p x**t with p = 1/mean, x = 1 - p, so the law of the sum after one
+        more step is g[t] = p f[t] + x g[t-1], exact up to any truncation (every term is >= 0).
         Computed once per (a, L or more) and cached in self.laws. Cost O(log D + min(n - a, L) * L) for D
         deliveries and n steps. words is the memory it holds, counted in 8-byte words: two per stored number,
         WORDS_ROW per row (the tuple, its numbers and the array header), and 2 WORDS_ROW for the law itself and its
@@ -1001,9 +1031,13 @@ class _Plan:
         di = bisect_left(self.dpos, a)      # the first delivery at or after a
         words = 2 * WORDS_ROW
         allh = True
+        rtk, rpk = set(), set()     # trucks that might have died since a (or the last goal), packages inside them
         for k in range(a, min(n, a + L)):
             m = L - (k - a)         # failures 0..m-1 still fit after this step
             st = steps[k]
+            if st.surv < 1.0:
+                rtk.add(st.tk)
+                rpk.update(st.carry)
             p = 1.0 / st.mean
             x = 1.0 - p
             if x > 0.0:
@@ -1025,10 +1059,14 @@ class _Plan:
                     mu += self.mean(prev, k + 1)
                     prev = k + 1
                     lsv = self.ls[k + 1] - ls0
-                    allh = allh and st.helper
-                    rows.append((k, dels[di][1], st.goal, mu, math.exp(lsv), lsv, st.helper, allh, cdf))
+                    # a death up to here can stop this delivery only if it hit the delivering truck or a truck
+                    # that carried the package; only then does it need a possible rescuer (helper) for the credit
+                    hx = st.helper or (st.tk not in rtk and st.pkg not in rpk)
+                    allh = allh and hx
+                    rows.append((k, dels[di][1], st.goal, mu, math.exp(lsv), lsv, hx, allh, cdf))
                     if st.goal:
-                        allh = True     # the world is back at the start: the next goal needs only later ones
+                        allh = True     # the world is back at the start, trucks alive: only later ones count
+                        rtk, rpk = set(), set()
                     di += 1
                 if k == n - 1:
                     fin = cdf
@@ -1164,11 +1202,7 @@ class Controller:
                     if pl is None:
                         continue
                     if by_rate:
-                        # expected reward per step, with the survival weight of _eval (the credit only if
-                        # another truck could carry q; the steps left are not known here)
-                        sv = math.exp(pl.ls[-1])
-                        hq = any(st.pkg == q and st.helper for st in pl.steps)
-                        score = m.rmean[q] * (sv + PSI * (1.0 - sv) if hq else sv) / max(pl.m[-1], 1e-9)
+                        score = self._gscore(q, pl)
                     else:
                         score = -pl.m[-1]
                     if best is None or score > best[0]:
@@ -1229,6 +1263,13 @@ class Controller:
         else:
             t += RESET_STEPS
         return r / max(t, 1e-9)
+
+    def _gscore(self, q, pl):
+        """Greedy score of package q with its plan pl: expected reward per step, with the survival weight of _eval
+        (the credit only with the rescue flag of q's delivery; the steps left are not known here), formed by _term
+        so that a survival below 2**-1022 does not make it 0."""
+        ls = pl.ls[-1]
+        return _term(self.m.rmean[q], LAW_ONE, _weight(math.exp(ls), ls, pl.rescue(q))) / max(pl.m[-1], 1e-9)
 
     def _compute_V0(self):
         V0 = self.V0
@@ -1299,10 +1340,10 @@ class Controller:
             k += 1
             pf = _cdf(cdf, L - c)      # 2**LAW_SHIFT times the exact chance that steps i..j resolve in L attempts
             # weight of the reward: the chance sv that no truck dies, and, heuristically, PSI of the rest, which
-            # other trucks might still deliver. That needs another truck able to carry the package to its
-            # destination (hp), and at least RESCUE_STEPS more plan steps (a RESCUE, and the move that killed the
-            # truck done again); otherwise there is no such credit. The goal needs every delivery up to it, so its
-            # reward gets the credit only if every one of them could be rescued (allh)
+            # other trucks might still deliver. That needs, if a death up to here could stop this delivery, another
+            # truck able to carry the package to its destination (hp), and at least RESCUE_STEPS more plan steps (a
+            # RESCUE, and the move that killed the truck done again); otherwise there is no such credit. The goal
+            # needs every delivery up to it, so its reward gets the credit only if all of them have hp (allh)
             spare = L - c >= RESCUE_STEPS
             acc += _term(r, pf, _weight(sv, lsv, hp and spare))
             if isgoal:

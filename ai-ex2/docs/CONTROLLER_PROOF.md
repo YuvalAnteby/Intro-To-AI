@@ -4,13 +4,13 @@ This document proves the properties of the controller in `ai-ex2/ex2.py` that ca
 assumptions each proof uses, and lists separately everything that is a heuristic or an approximation.
 The engine it is checked against is `ai-ex2/ext_logistics.py`.
 
-Line numbers such as `ex2.py:1851` refer to the version of `ex2.py` in the same commit as this file.
+Line numbers such as `ex2.py:1883` refer to the version of `ex2.py` in the same commit as this file.
 Line numbers such as `engine:309` refer to `ext_logistics.py`.
 
 How to read it:
 
 - Section 0 lists every claim and its status (proved, exact, proved only in a special case, heuristic).
-- Sections 0.1 to 0.13 list what changed after each of the thirteen reviews of earlier versions, which had false claims.
+- Sections 0.1 to 0.14 list what changed after each of the fourteen reviews of earlier versions, which had false claims.
 - Section 1 fixes the model and the assumptions.
 - Parts A to E are the proofs.
 - Part F lists what is not proved: heuristics, approximations, and the status of every gap found so far.
@@ -32,7 +32,7 @@ How to read it:
 | S8 | The value table `V0` is well defined, non-negative and non-decreasing. | **Proved** (non-decreasing is now enforced by the code) | Lemmas E.2, E.3 |
 | S9 | Deterministic case (every s = 1, d = 0, q = 1): W_C(ℓ) − ℓ·ε ≤ `V0[ℓ]` ≤ W_C(ℓ), where W_C is the best expected reward of a "cycle policy" over the candidate plans and ε = 10⁻⁹·2⁻ᵏ is the tie tolerance (10⁻⁹ in the problem's units, §1.1). | **Proved** in exact arithmetic (assumption A-FP) | Thm E.4 |
 | S10 | Deterministic case: the controller's expected reward is at least `V0[H]` − (H+1)·ε. | **Proved** (assumptions A-EXC, A-FP). The first version needed a hypothesis (H1); this one does not. | Thm E.6 |
-| S11 | Stochastic case: `V0` and the RESET decisions. | **Approximation.** The exact parts and the approximations are listed. The exact part concerns only the timing of a delivery, not whether it happens: the chance pf that all attempts up to it resolve within the steps left is computed exactly for every number of spare steps (Lemma D.7, in exact arithmetic; the computation has no cancellation; 0 when it needs more plan steps than the steps left). pf never falls when the steps left grow (Lemma D.8), so every option value computed from one law is non-decreasing in the steps left (Lemma E.3, also in floating point). Whether the delivery happens depends on truck deaths: since the thirteenth review `_eval` weights each reward with a lower bound on the chance that a fixed recovery policy ψ (follow the plan, skip what a death makes impossible, let one other truck take over the deliveries that one death stops, of packages inside the dead truck or left lying where no other truck moves them, and deliver them by roads) makes the delivery in time; in exact arithmetic the reward part of every option is at most ψ's expected reward (**proved**, Theorem D.6b, assumptions A-RNG, A-FP). It is not a bound for the controller's own run, which replans after a death, and `_eval` continues with V at the mean duration (D.6, F.3). After every failed attempt, including a ferry drift, the controller picks again what to deliver (F.3 item 6). | D.6, D.7, D.8, E.3, E.8, F.3 |
+| S11 | Stochastic case: `V0` and the RESET decisions. | **Approximation.** The exact parts and the approximations are listed. The exact part concerns only the timing of a delivery, not whether it happens: the chance pf that all attempts up to it resolve within the steps left is computed exactly for every number of spare steps (Lemma D.7, in exact arithmetic; the computation has no cancellation; 0 when it needs more plan steps than the steps left). pf never falls when the steps left grow (Lemma D.8), so every option value computed from one law is non-decreasing in the steps left (Lemma E.3, also in floating point). Whether the delivery happens depends on truck deaths: since the thirteenth review `_eval` weights each reward with a lower bound on the chance that a fixed recovery policy ψ (follow the plan, skip what a death makes impossible, let one other truck take over the deliveries that one death stops, of packages inside the dead truck or left lying where no other truck moves them, and deliver them by roads) makes the delivery in time; in exact arithmetic the reward part of every option is at most ψ's expected reward (**proved**, Theorem D.6b, assumptions A-RNG, A-FP). It is not a bound for the controller's own run, which replans after a death, and `_eval` continues with V at the mean duration, counting the free reset after a goal only with the goal's chance (E.1, F.3). After every failed attempt, including a ferry drift, the controller picks again what to deliver (F.3 item 6). | D.6, D.7, D.8, E.3, E.8, F.3 |
 | S12 | Merging search nodes by canonical form never merges two nodes with different cheapest remaining costs. | **Proved** (the first version's claim was false; the proof now uses forced unload chains, because unloads go by reward; see C.3) | Lemma C.3 |
 | S13 | For any mix of trucks: the pruning bound `hlow` and the bounds of `lower_bound` are true lower bounds, and the replan skip test never skips an option that has at least one delivery, stops at or before the plan's first goal step, and beats RESET. | **Proved in exact arithmetic** (A-FP). The second version proved it only for equal trucks, and the code was wrong for mixed trucks (0.2). In floating point the skip test keeps a margin of 10⁻⁹ relative to the largest value involved; that this margin covers the rounding is argued, not proved (F.2). | Lemmas F.1, F.2, Cor. F.2 |
 | S14 | The plans have minimal cost, and the candidate set contains the best subset of packages. | **Not claimed.** Weighted A\* with an inadmissible heuristic, search restrictions, and a heuristic candidate set. | F.1, F.3 |
@@ -346,6 +346,35 @@ credit again, I replaced it:
 - **D.6, D.7, B.4, B.6, E.1, E.3 (item 1), F.2, F.3, F.4, F.5, Part G and the appendix** describe the new weights.
   E.3 item 1 now holds for a fixed law: the credits depend on the horizon for which the law is computed (D.6).
 
+### 0.14 Changes after the fourteenth review
+
+A fourteenth review of the previous version (commit 2c7b7c8) found six problems, reproduced with small problems of
+my own (`repro14.py`); status in F.4. None of them affected the safety of the actions.
+
+- **ψ's rescuer is the code's (R14-1).** D.6.1 now defines the chosen rescuer as the one `_rescue` picks, by its
+  computed score, instead of "the largest expected rescue reward", which the code does not compute. Theorem D.6b's
+  proof was unchanged by this: it uses only that the items come from the chosen rescuer.
+- **The free reset after a goal counts with the goal's chance (R14-2).** A goal option's continuation was V(L − μ),
+  as if the goal were certain. It is now (1 − p)·V(L − μ − 5) + p·V(L − μ), with p the goal chance of D.6 (E.1,
+  `_mix`). This changes decisions: Part G item 6 has the rewards.
+- **No underflow in the rescuer ranking (R14-3).** The scores are added as logarithms. In the review's example
+  (a reward of 2¹⁰⁷⁸ as a Python `int`, so the rewards are scaled) the old ranking took the worse backup and changed
+  the decision. My first reproduction wrote that reward as a float, which overflows, and I wrongly concluded that
+  the case could not arise; I found the mistake while rechecking, before pushing (F.4).
+- **Costs (R14-4, R14-5).** `_combine` visits an item only from its first index, and the array of segment ends over
+  the whole plan is gone, so D.7's count is now what the code does.
+- **Memory (R14-6).** B.6 counts the credits and `fin` in the candidates' laws.
+- **Cost of the R14-2 fix.** p is (a lower bound of) ψ's goal chance, which can be well below the controller's own
+  (the controller replans after a death), so goal plans are now valued lower. On two of my 80 random problems the mean reward fell by 8% and
+  5% (108.0 → 99.2 and 214.0 → 202.4 over 130 paired seeds); 72 of the 80 problems and 56 of my 60 rescue-focused
+  problems gave identical rewards, and the other changes were within noise (F.3 item 2, Part G item 6). I kept the
+  fix: the old continuation valued plans above what they earn (R14-2), which is the kind of error the thirteenth
+  round set out to remove.
+- **The F.4 table of the thirteenth review** had no header, so it did not render as a table; it has one now.
+- **An independent check before pushing.** A fresh reviewer, with its own simulation of ψ on the engine (8,129 plan,
+  start and horizon settings, no violation of Theorem D.6b), found a scan in `rescue_at` that the budget did not
+  count, four places where the text still disagreed with the code, and a slower `_compute_V0` (F.4 C14-1 to C14-3).
+
 ---
 
 ## 1. Model and assumptions
@@ -557,7 +586,7 @@ engine's `NUMBER`. So for every string NAME{x₁,…,x_k} that the controller bu
 - **Locations.** These lie in [0, n).
 - **IDs.** IDs are ints (§1.1), and the state tuples the controller receives keep them as ints. ∎
 
-**Lemma A.4 (`_legal` is exactly the legal set).** For every reachable S, `Controller._legal(S)` (ex2.py:1749) = Legal(S).
+**Lemma A.4 (`_legal` is exactly the legal set).** For every reachable S, `Controller._legal(S)` (ex2.py:1781) = Legal(S).
 
 *Proof.* `_legal` reads the same fields as the engine: loc, load, alive, port, aboard, the package locations, and
 the game tables `ferry_ports`, `neighbors`, `ferry_capacity`, `truck_capacity`, `package_weight`.
@@ -584,16 +613,16 @@ the game tables `ferry_ports`, `neighbors`, `ferry_capacity`, `truck_capacity`, 
 
 **Theorem A.5 (safety).** Assume (A-ID) and (A-PY), and that the constructor returns (case 3). For every reachable
 state S that the engine passes,
-`choose_next_action(S)` (ex2.py:1730–1747) returns a `str` in Legal(S).
+`choose_next_action(S)` (ex2.py:1762–1779) returns a `str` in Legal(S).
 
 *Proof.* There are three cases.
 
 1. **`_legal(S)` raises.** The method returns `"RESET"` ∈ Legal(S).
 2. **Otherwise `legal` = Legal(S)** by Lemma A.4.
-   - **What `_choose` can return.** `_choose(S)` either returns a value `a`, or raises an `Exception`, which sets `a = None`. Every `return` in `_choose` (ex2.py:1784, 1817, 1822, 1854, 1857) returns `"RESET"` or `st.action`. Here `st.action` is a `str` built with `%` in `Model.expand` (ex2.py:861–931), `sail_action` (ex2.py:285–291) or `_patch_drift` (ex2.py:1888).
+   - **What `_choose` can return.** `_choose(S)` either returns a value `a`, or raises an `Exception`, which sets `a = None`. Every `return` in `_choose` (ex2.py:1816, 1849, 1854, 1886, 1889) returns `"RESET"` or `st.action`. Here `st.action` is a `str` built with `%` in `Model.expand` (ex2.py:855–925), `sail_action` (ex2.py:285–291) or `_patch_drift` (ex2.py:1920).
    - **The membership test.** So `a` is a `str` or `None`. Both are hashable, so the test `a in legal` cannot raise.
    - **The result.** If a ∈ legal, the method returns a. Otherwise it returns `"RESET"`. In both cases the result lies in Legal(S).
-3. **The constructor** (ex2.py:1471–1500). Before its `try`, it only reads the clock and assigns attributes of fixed size (numbers, `None`, empty containers, and the one-element list `V0`). Everything that depends on the problem is inside the `try`: `int(game.horizon)`, the time limit 0.5·H + 20, the list `V0` of H + 2 numbers, `_Model`, `key_of` and `_prepare`. If any of them raises, `self.m = None` and `_choose` returns `"RESET"` on every call. The statements before the `try` can fail only if Python cannot allocate a few small objects (`MemoryError`); then the constructor raises, there is no controller, and this theorem says nothing. Before the ninth review `V0` and the time limit were built before the `try`, so a valid horizon of 10²⁰ made the constructor raise `OverflowError` (review finding R9-7); it now returns, and the controller only resets. ∎
+3. **The constructor** (ex2.py:1499–1528). Before its `try`, it only reads the clock and assigns attributes of fixed size (numbers, `None`, empty containers, and the one-element list `V0`). Everything that depends on the problem is inside the `try`: `int(game.horizon)`, the time limit 0.5·H + 20, the list `V0` of H + 2 numbers, `_Model`, `key_of` and `_prepare`. If any of them raises, `self.m = None` and `_choose` returns `"RESET"` on every call. The statements before the `try` can fail only if Python cannot allocate a few small objects (`MemoryError`); then the constructor raises, there is no controller, and this theorem says nothing. Before the ninth review `V0` and the time limit were built before the `try`, so a valid horizon of 10²⁰ made the constructor raise `OverflowError` (review finding R9-7); it now returns, and the controller only resets. ∎
 
 Theorem A.5 does not depend on the planner. Part C shows the planner never needs this fallback (Corollary C.8).
 
@@ -603,7 +632,7 @@ Theorem A.5 does not depend on the planner. Part C shows the planner never needs
 
 **B.1 Search nodes.**
 
-- **Node form.** A node of `search` (ex2.py:402) is s = (φ, τ, ρ, π):
+- **Node form.** A node of `search` (ex2.py:396) is s = (φ, τ, ρ, π):
   - focus φ ∈ {−1} ∪ {0, …, 2T−1};
   - τ_i ∈ [0, n+F);
   - ρ_j ∈ [0, n);
@@ -624,7 +653,7 @@ Theorem A.5 does not depend on the planner. Part C shows the planner never needs
 - **Conclusion.** Pushes, and therefore pops, are finite. ∎
 
 **Lemma B.3 (deadline and caps).** Before every pop whose number is a multiple of 128 (pops of already closed nodes
-count too), the loop (ex2.py:713–718) returns `None` if any of these holds:
+count too), the loop (ex2.py:707–712) returns `None` if any of these holds:
 
 - the clock is past `deadline`;
 - the number of expansions is past `max_exp` (2·10⁶);
@@ -668,17 +697,17 @@ bounded several consecutive pieces (third review). The bounds below count readin
 returns happens:
 
 1. **`search` with deadline dl:** by max(dl, y) + 2δ;
-2. **`robust_search` (ex2.py:837) with deadline D:** by max(D, y) + 0.08 s + 8δ;
-3. **`plan` (ex2.py:804) and `_make_plan` with deadline D:** by max(D, y) + Ω, where Ω = δ + K·(0.08 s + 8δ) and K is
+2. **`robust_search` (ex2.py:831) with deadline D:** by max(D, y) + 0.08 s + 8δ;
+3. **`plan` (ex2.py:798) and `_make_plan` with deadline D:** by max(D, y) + Ω, where Ω = δ + K·(0.08 s + 8δ) and K is
    the largest number of components that one call of `plan` plans (K ≤ n).
 
 Moreover:
 
-4. **`_prepare` (ex2.py:1587)** ends its candidate work by max(t_end, t₀ + T_model) + Ω + 9δ, where
+4. **`_prepare` (ex2.py:1615)** ends its candidate work by max(t_end, t₀ + T_model) + Ω + 9δ, where
    t_end = t₀ + min(20 s, 0.35·SAFETY·limit) = t₀ + min(20 s, 0.1575·limit), t₀ is the start of the constructor
-   (ex2.py:1472, 1592), and T_model is the time of model construction (`_Model.__init__`). So model construction
+   (ex2.py:1500, 1620), and T_model is the time of model construction (`_Model.__init__`). So model construction
    counts against this budget. `_compute_V0` runs after that, without a budget (B.5).
-5. **`_pick` (ex2.py:1929)**, in a call that computes candidates, ends by t₀ + 0.45·limit − 0.4 s + Ω + 10δ, and
+5. **`_pick` (ex2.py:1961)**, in a call that computes candidates, ends by t₀ + 0.45·limit − 0.4 s + Ω + 10δ, and
    if it is given a time allowance `cap`, also by e + cap + Ω + 10δ, where e is its first clock reading. A call that
    finds its candidates in the cache runs no search, and neither does a call with `cap` < 0.1 s.
 6. **Work that is not budgeted.** All of it is polynomial and runs over finite collections:
@@ -762,17 +791,21 @@ Measured from the start of the constructor, the controller's last action is retu
   (2T + 2(T+1)²)·T·Σ_f m_f rows.
 - **The `_pick` cache.** It holds at most one candidate list per decision that computed candidates.
 - **Deliveries per plan.** Every plan the controller holds has at most P² deliveries. A single `_make_plan` stops at
-  the goal step (ex2.py:900–904), and before it no package is delivered twice, since a delivered package stays
-  delivered until the goal. A plan of `_candidates` (ex2.py:1523–1585) is one such plan, two in a row, or at most
+  the goal step (ex2.py:894–898), and before it no package is delivered twice, since a delivered package stays
+  delivered until the goal. A plan of `_candidates` (ex2.py:1551–1613) is one such plan, two in a row, or at most
   |feas| ≤ P in a row (the greedy orders); a drift patch and a kept rest are suffixes of a plan. After a goal step the
   world is back at K0, so a later part can deliver a package again: from a key where a truck carries A at A's
   destination, a plan for B unloads A first, reaches the goal with B, and then delivers A again (A, B, A with P = 2;
   Part G item 14). For the candidates in C the bound is P, by Lemma E.5.
 - **Plan laws.** A law from start a with horizon L has one row per delivery at most L steps away, so at most
-  min(D, L) rows, and the row of the delivery c steps away holds at most L − c + 1 numbers (D.7). The laws of the
-  candidates in C from step 0 are kept: at most |C|·P·(H + 1) ≤ 5P²·(H + 1) numbers. Of all other laws, `_law`
-  (ex2.py:1665) keeps the most recently used: at most LAW_CACHE = 256 of them, and, besides the newest, at most
-  LAW_WORDS = 2,000,000 words, where `law` counts the memory of a law (ex2.py:1315) as 2 words per stored number,
+  min(D, L) rows, and the row of the delivery c steps away holds at most 3(L − c + 1) numbers: its time law and up to
+  two rescue credits, of the delivery and of its goal reward (D.6.3, D.7); the law also holds `fin`, at most L + 1
+  numbers, when the plan's last step is not a delivery. The laws of the candidates in C from step 0 are kept: at
+  most |C|·(3P + 1)·(H + 1) ≤ 5P·(3P + 1)·(H + 1) numbers. (The thirteenth version said |C|·P·(H + 1), which
+  counted neither the credits nor `fin`: one candidate with a 3-step delivery, H = 10 and a backup truck holds 24
+  numbers, review finding R14-6.) Of all other laws, `_law`
+  (ex2.py:1693) keeps the most recently used: at most LAW_CACHE = 256 of them, and, besides the newest, at most
+  LAW_WORDS = 2,000,000 words, where `law` counts the memory of a law (ex2.py:1326) as 2 words per stored number,
   WORDS_ROW = 72 words per row, 2·WORDS_ROW for the law and its entries in `laws` and in the LRU cache, and
   CRED_WORDS = 28 words per rescue credit of D.6 (besides its 2 words per number); the rows' rewards belong to the
   model. On 64-bit CPython 3.13 this count covers the objects a law holds, each object's size (`sys.getsizeof`)
@@ -814,9 +847,9 @@ the plan's use (F.3 item 6) takes place at the same decision, and also when the 
 R_k + (0.05·limit − R_k) + Ω + 12δ. A call made when R > 0.05·limit − 0.1 s has `cap` < 0.1 s and computes no
 candidates (on a cache miss `_pick` returns at `cap` < 0.1 whatever the clock says, B.4 item 5; with `cap` = 0.1
 exactly it may build). In the code, a decision with a
-recorded failure (ex2.py:1791–1803) calls `_pick` in two places only: the re-pick of the current plan
-(ex2.py:1824–1849), and `_replan`, which `_choose` calls with the failure flag when no plan is left to follow
-(ex2.py:1820, 1896–1927). Both go through the timed call with `cap`. ∎
+recorded failure (ex2.py:1823–1835) calls `_pick` in two places only: the re-pick of the current plan
+(ex2.py:1856–1881), and `_replan`, which `_choose` calls with the failure flag when no plan is left to follow
+(ex2.py:1852, 1928–1959). Both go through the timed call with `cap`. ∎
 
 The fourth version only checked R < 0.05·limit before a call and then gave the call the full budget (up to 1.5 s),
 so the total could pass the share by almost 1.5 s (review finding R5-4). The fifth gave the cap, but a decision that
@@ -833,8 +866,8 @@ and `_replan` picked without a cap (review finding R7-1).
 
 - **Keys.** For a search node s = (φ, τ, ρ, π) with fixed alive vector α, let key(s) = (τ, ρ, π, α).
 - **Matching.** A reachable state S matches s if κ(S) = key(s).
-- **Successors.** `expand(s)` (ex2.py:534–697) returns triples (a, s′, c), where a is a macro action and c its cost.
-- **Primitive steps.** `Model.expand` (ex2.py:861) turns macros into primitive steps `_Step(action, before, after, …)`.
+- **Successors.** `expand(s)` (ex2.py:528–691) returns triples (a, s′, c), where a is a macro action and c its cost.
+- **Primitive steps.** `Model.expand` (ex2.py:855) turns macros into primitive steps `_Step(action, before, after, …)`.
 - **Planned probabilities.** The code plans with s̃_t = s_t if s_t ≥ PMIN = 10⁻¹² and s̃_t = 0 otherwise, and with
   q̃_f = q̂_f if q̂_f ≥ PMIN and q̃_f = 0 otherwise (q̂_f below; the note after D.2 discusses the cutoff). Every cost
   below uses s̃ and q̃. Where s̃_t > 0 (q̃_f > 0) they equal the physical s_t (q̂_f).
@@ -871,7 +904,7 @@ For every successor, also those with c = ∞, c equals the sum of the primitive 
 **Successors of infinite cost.** `expand` can return successors with c = ∞, and for them the second item is false.
 Example from the review: a truck with s_t = 1 and d_t = 1 is in `live` (its `cact` is 1), but `cdrive[t]` = ∞, and
 its DRIVE and BOARD successors have planned success probability (1 − d_t)·s̃_t = 0. The search drops every such successor
-before it is stored, by the test `g2 >= ub` (ex2.py:742), because g2 = ∞ ≥ ub always holds. So no node reached
+before it is stored, by the test `g2 >= ub` (ex2.py:736), because g2 = ∞ ≥ ub always holds. So no node reached
 through one is ever stored, expanded or returned, and every macro in a returned plan has finite cost. The previous
 version stated the lemma for all successors, which was false as written.
 
@@ -881,7 +914,7 @@ probability is s_t ≥ s̃_t > 0 (t ∈ `live`). For DRIVE and BOARD it is (1 �
 `cdrive[t]` < ∞, which by its definition (ex2.py:199–212) means (1 − d_t)·s̃_t > 0, so s̃_t = s_t and
 (1 − d_t)·s_t > 0.
 
-- **Forced UNLOAD (ex2.py:561–573).**
+- **Forced UNLOAD (ex2.py:555–567).**
   - *Condition.* t ∈ live stands at l, π_p = n+t, and g_p = l.
   - *Legal.* UNLOAD{p,t} needs t alive at l with p inside t.
   - *Effect.* Since l = g_p, p is delivered, which is π_p = −1 in s′. If no package is left, the result is S0.
@@ -897,7 +930,7 @@ probability is s_t ≥ s̃_t > 0 (t ∈ `live`). For DRIVE and BOARD it is (1 �
   - *Condition.* π_p = n+d with α_d = false, and τ_d = l. The table `indead` is keyed by τ_d, and τ_d < n by A.1(4). The package fits.
   - *Legal.* Every precondition of RESCUE holds.
   - *Effect.* π_p = n+t.
-- **Relay UNLOAD (ex2.py:625–631).**
+- **Relay UNLOAD (ex2.py:619–625).**
   - *Condition.* t ∈ live stands at l, l ∈ `relay` or `cdrive[t]` = ∞, and p is a target inside t.
   - *Legal.* Yes.
   - *Effect.* The forced-unload rule returns first whenever some package inside a live truck has its goal at that truck's location. So here g_p ≠ l, success leaves p lying at l, and π_p = l.
@@ -905,14 +938,14 @@ probability is s_t ≥ s̃_t > 0 (t ∈ `live`). For DRIVE and BOARD it is (1 �
   - *Condition.* f ∈ `act_ferries`, ρ_f = l, and occ_f < k_f. Here occ_f = |{i : τ_i = n+f}| = aboard_f by A.1(2).
   - *Legal.* Yes.
   - *Effect.* τ_t = n+f.
-- **DRIVE macro ("D", t, x) (ex2.py:646–672).**
+- **DRIVE macro ("D", t, x) (ex2.py:640–666).**
   - *Condition.* x ≠ l and rd(l,x) < ∞.
-  - *Primitive steps.* `Model.expand` emits DRIVE{t, v, toward[x][v]} until v = x (ex2.py:871–881).
+  - *Primitive steps.* `Model.expand` emits DRIVE{t, v, toward[x][v]} until v = x (ex2.py:865–875).
   - *Legal.* By Lemma C.1, each step is legal once the earlier ones succeeded.
   - *Effect.* The loop ends after exactly rd(l,x) steps, at x. The cost rd(l,x)·cdrive[t] is the sum of the step costs.
-- **SAIL ("S", f, b) (ex2.py:673–697).**
+- **SAIL ("S", f, b) (ex2.py:667–691).**
   - *Condition.* φ = −1, f ∈ `act_ferries`, b ∈ P_f and b ≠ a := ρ_f.
-  - *Primitive step.* `sail_action(f, a, b)` (ex2.py:924–930).
+  - *Primitive step.* `sail_action(f, a, b)` (ex2.py:918–924).
   - *Legal.* The ferry is at a. The target is b, or a port x ∈ P_f ∖ {a, b}. Either way it is a port of f other than a.
   - *Success.* The ferry ends at b, which is s′. For a ferry that is not aimed, this is the engine's success, with probability q_f = q̂_f. For an aimed ferry, it is an engine *failure* that lands on b: the failure draws uniformly from P_f ∖ {x}, which has m_f − 1 ports and contains b, so the probability is (1 − q_f)/(m_f − 1) = q̂_f. In both cases q̂_f = q̃_f > 0 because `csail[f]` < ∞.
 
@@ -927,13 +960,13 @@ and after its success. ∎
 *Definitions.*
 
 - **Search paths and c\*.** The search tests for the goal when it pops a node and never expands a goal node
-  (ex2.py:724–737). So call a path in the successor graph a *search path* if no node before its last one is a goal
+  (ex2.py:718–731). So call a path in the successor graph a *search path* if no node before its last one is a goal
   node, and let c\*(s) be the least cost of a search path from s to a goal node (∞ if there is none).
 - **Forced pairs.** F(s) is the set of pairs (p, t) with t ∈ `live`, t standing at l = τ_t < n, π_p = n+t and
   g_p = l. The node s is *forced* if F(s) ≠ ∅.
-- **The forced rule (ex2.py:561–573).** If s is forced, expand(s) returns exactly one successor: for the first truck t
+- **The forced rule (ex2.py:555–567).** If s is forced, expand(s) returns exactly one successor: for the first truck t
   in the order of `live` that appears in F(s), it unloads the package p with (p, t) ∈ F(s) that has the smallest
-  `uorder[p]` = ([p is not a target], −r̄_p, p) (ex2.py:432–433), sets π_p = −1 and φ = −1, at cost `cact[t]`. So
+  `uorder[p]` = ([p is not a target], −r̄_p, p) (ex2.py:426–427), sets π_p = −1 and φ = −1, at cost `cact[t]`. So
   the order is: trucks in `live` order; inside a truck, targets first, then higher mean reward, then lower index.
 
 Then:
@@ -943,7 +976,7 @@ Then:
 2. F(σs) = {(σ(p), t) : (p, t) ∈ F(s)}, the goal test is invariant under σ, and so is h in exact arithmetic (A-FP);
 3. c\*(σs) = c\*(s) for every node s.
 
-`canon` (ex2.py:438–457) maps a node to one member of its σ-orbit: it sorts the π values inside every class with at
+`canon` (ex2.py:432–451) maps a node to one member of its σ-orbit: it sorts the π values inside every class with at
 least 2 members. Two nodes with the same canonical form have equal φ, τ and ρ, and the same multiset of π values in
 every class, so one is σ of the other for such a σ. Therefore:
 
@@ -1032,7 +1065,7 @@ engine adds after the goal (§1.3), are not local: they move every object of eve
   that may follow it.
 
 So macros planned separately for different components from the same key can be run one after the other. This is what
-`plan` (ex2.py:804) does. The two resets do not break this: a plan never contains RESET (its steps are the edges of
+`plan` (ex2.py:798) does. The two resets do not break this: a plan never contains RESET (its steps are the edges of
 `Model.expand`, which generates local actions only), and the free reset can follow only the step that delivers the last
 undelivered package, and that is the last step of the plan (Theorem C.5, proof of item 4), so no later macro is run from the state the free
 reset produced.
@@ -1051,16 +1084,16 @@ reset produced.
   The same holds for each effect, apart from the free reset after the goal. A RESCUE involves two trucks and a package
   at one location, so one component.
 - **The search of component u.** It receives only u's trucks and ferries, and its targets are u's packages. A forced unload delivers only a package inside a truck of u.
-- **Delivered targets.** `plan` skips every target that is already delivered (π = −1) in its key (ex2.py:810–811). The
+- **Delivered targets.** `plan` skips every target that is already delivered (π = −1) in its key (ex2.py:804–805). The
   previous version did not, and grouped such a package under `ucomp[−1]`, the component of location n − 1 (review
   finding R2-4). That did not make plans unsound, since a search treats π = −1 as delivered, but it could start a
   needless search and counted the delivered package's reward when ordering components. ∎
 
 **Theorem C.5 (plan soundness).** Let Π = (σ₀, …, σ_{m−1}) be any plan the controller can hold. It may be built by:
 
-- `_make_plan` (ex2.py:1513);
-- a concatenation in `_candidates` (ex2.py:1523–1585): "p first, then the rest", and the prefixes of the two greedy chains;
-- `_patch_drift` (ex2.py:1873).
+- `_make_plan` (ex2.py:1541);
+- a concatenation in `_candidates` (ex2.py:1551–1613): "p first, then the rest", and the prefixes of the two greedy chains;
+- `_patch_drift` (ex2.py:1905).
 
 Write β_i = σ_i.before and α_i = σ_i.after. Then:
 
@@ -1071,12 +1104,12 @@ Write β_i = σ_i.before and α_i = σ_i.after. Then:
 
 *Proof.*
 
-- **Single `_make_plan`.** Items 1–3 follow from Lemmas C.2 and C.4, macro by macro. `Model.expand` stops right after the goal step (ex2.py:900–904).
+- **Single `_make_plan`.** Items 1–3 follow from Lemmas C.2 and C.4, macro by macro. `Model.expand` stops right after the goal step (ex2.py:894–898).
 - **Concatenations.** Each later part was planned from the `after` key of the earlier part's last step, with only the
-  packages that are still undelivered in that key as targets (ex2.py:1547–1553, 1576–1585). An earlier part can deliver
+  packages that are still undelivered in that key as targets (ex2.py:1575–1581, 1604–1613). An earlier part can deliver
   a package that is not its target, by a forced unload of a package that was already inside a truck.
 - **Patched plans.** See Theorem C.7(c).
-- **Item 4: the last macro.** A search returns only when every target has π = −1 (ex2.py:724–737), and only an UNLOAD at the goal sets π to −1. A node on the returned path before its end was expanded, so it was not a goal node. So the last macro is a delivery of a target, and a goal step can only be the last step of one search. Components are planned for disjoint sets of undelivered packages, so the goal cannot be reached before the last component's last macro either.
+- **Item 4: the last macro.** A search returns only when every target has π = −1 (ex2.py:718–731), and only an UNLOAD at the goal sets π to −1. A node on the returned path before its end was expanded, so it was not a goal node. So the last macro is a delivery of a target, and a goal step can only be the last step of one search. Components are planned for disjoint sets of undelivered packages, so the goal cannot be reached before the last component's last macro either.
 - **Item 4: non-empty plans.** `_make_plan` returns `None` for an empty plan.
 - **Item 4: other plan kinds.** A concatenation ends with the end of its last part. A patched plan keeps the tail of the old plan, which cannot end with the SAIL it patches. ∎
 
@@ -1101,13 +1134,13 @@ A step that is not a goal step can still have α_i = K0 by coincidence (for exam
 a truck back to its start). Nothing below assumes otherwise.
 
 **Theorem C.7 (tracking).** Suppose the controller returned σ = σ_i (so `last` = i) in a state S with κ(S) = β_i,
-and let S′ be the next state. Then exactly one of these holds, and the tracking code of `_choose` (ex2.py:1789–1804)
+and let S′ be the next state. Then exactly one of these holds, and the tracking code of `_choose` (ex2.py:1821–1836)
 reacts as stated:
 
-- **(a) Success.** κ(S′) = α_i. It sets `pi = i+1`, and κ(S′) = β_{i+1} by C.5(1). If σ_i was a goal step, it also sets `goal_done`, and `_start_cycle` then runs with the rest of the plan as one of its options (ex2.py:1806–1811).
+- **(a) Success.** κ(S′) = α_i. It sets `pi = i+1`, and κ(S′) = β_{i+1} by C.5(1). If σ_i was a goal step, it also sets `goal_done`, and `_start_cycle` then runs with the rest of the plan as one of its options (ex2.py:1838–1843).
 - **(b) No effect.** κ(S′) = β_i. This happens after a failed truck action, or a SAIL whose ferry landed on its start port a. It sets `pi = i` and records a failed attempt (`failed`, used by F.3 item 6). By Lemma A.2, S′ = S, so σ_i is legal again.
 - **(c) SAIL to b landed on a port c ∉ {a, b}.** κ(S′) differs from β_i only in ρ_f = c. For a ferry that is not aimed this is a drift; for an aimed ferry it includes the engine's success, which lands on x.
-  - `_patch_drift` builds σ′ with action `sail_action(f, c, b)`, before = κ(S′) and after = α_i, followed by σ_{i+1}, … (ex2.py:1888), and the tracking code records a failed attempt: the step did not reach α_i.
+  - `_patch_drift` builds σ′ with action `sail_action(f, c, b)`, before = κ(S′) and after = α_i, followed by σ_{i+1}, … (ex2.py:1920), and the tracking code records a failed attempt: the step did not reach α_i.
   - σ′ is legal by the SAIL case of Lemma C.2 with a = c, and its success leads to ρ_f = b, which is the key α_i. So C.5 holds for the patched plan.
 - **(d) The acting truck died (DRIVE or BOARD).** κ(S′) differs from β_i only in α_t, which is now false. The plan is dropped, and `_replan` plans from κ(S′).
 
@@ -1126,13 +1159,13 @@ steps, a LOAD fails with 2 steps left, and the controller then returns RESET bec
   - (a) and (b) are distinct by C.6.
   - In (c), ρ_f = c ≠ b, while α_i has ρ_f = b (a SAIL never gives K0), and c ≠ a, while β_i has ρ_f = a.
   - In (d), alive_t is false, while α_i has alive_t true: for a DRIVE or BOARD, α_i is β_i with τ_t changed, and t was alive to act.
-- **The order of the code.** The code tests (a), then (b), then `_patch_drift`. `_patch_drift` returns `True` exactly when the step is a SAIL, the key differs from β_i only at ρ_f, and the new port is ≠ b (ex2.py:1875–1894). Everything else is (d). ∎
+- **The order of the code.** The code tests (a), then (b), then `_patch_drift`. `_patch_drift` returns `True` exactly when the step is a SAIL, the key differs from β_i only at ρ_f, and the new port is ≠ b (ex2.py:1907–1926). Everything else is (d). ∎
 
 **Corollary C.8 (plan steps are always legal).** Assume (A-PY). Whenever `_choose` returns `self.plan.steps[self.pi].action`, the current key equals that step's `before`, so the action is legal by C.5(2).
 
 *Proof.* Every assignment of (`plan`, `pi`) keeps κ(S) = β_pi:
 
-- `_start_cycle` (ex2.py:1859): it runs only at key K0. It takes a candidate built at K0 with `pi = 0`, or the kept rest (Π, `pi`) of the current plan with 0 < `pi` < |Π|, where β_pi = κ(S) = K0 by tracking (Theorem C.7): after a goal step i, `pi` = i+1 and β_{i+1} = α_i = K0; after a failed attempt, β_pi is the key itself;
+- `_start_cycle` (ex2.py:1891): it runs only at key K0. It takes a candidate built at K0 with `pi = 0`, or the kept rest (Π, `pi`) of the current plan with 0 < `pi` < |Π|, where β_pi = κ(S) = K0 by tracking (Theorem C.7): after a goal step i, `pi` = i+1 and β_{i+1} = α_i = K0; after a failed attempt, β_pi is the key itself;
 - `_replan` and `_pick`: plans built from the current key, or taken from the cache entry for that key, with `pi = 0`;
 - the re-pick (F.3 item 6): the same;
 - tracking: by Theorem C.7.
@@ -1208,7 +1241,7 @@ q̂_f < PMIN; see the note after D.2).
    Geometric(q̂_f). If moreover q̂_f ≥ PMIN (so q̃_f = q̂_f), its mean and variance are `csail` and `vsail`
    (ex2.py:215–225). If q̂_f < PMIN, the code has q̃_f = 0 and `csail` = ∞, although for 0 < q̂_f < PMIN the true
    mean 1/q̂_f is finite; then no plan contains a SAIL of f (the search drops every ferry with `csail` = ∞,
-   ex2.py:415). If q̂_f = 0 the ferry never reaches b.
+   ex2.py:409). If q̂_f = 0 the ferry never reaches b.
 2. **Optimality.** Consider any rule that, while the ferry is not at b, picks the next SAIL target as any function of
    the history. Its number of attempts τ until the ferry is at b satisfies E[τ] ≥ 1/p*, where
    p* = max(q, (1−q)/(m−1)) for m ≥ 3 and p* = q for m = 2 (with 1/0 = ∞). The controller's rule has q̂_f = p*, so
@@ -1243,7 +1276,7 @@ on its start port.
   N_k and O_k are defined even if the run never reaches step k (for example after a death); then they are virtual
   quantities.
 - **Notation.** Let T_{i,j} = Σ_{k=i}^{j} N_k, and let E_{i,j} be the event that O_k = success for every k in i..j.
-- **Claims.** With m and ls the prefix sums of `_Plan` (ex2.py:1068–1088), in exact arithmetic (A-FP), and for the
+- **Claims.** With m and ls the prefix sums of `_Plan` (ex2.py:1071–1091), in exact arithmetic (A-FP), and for the
   planned probabilities of D.2–D.4 (all positive, since a plan has only steps of finite cost):
   1. E[T_{i,j}] = m[j+1] − m[i];
   2. Var[T_{i,j}] = Σ_{k=i}^{j} var_k, the sum of the step variances of D.2–D.4 (`_Step.var`; since the sixth review
@@ -1273,14 +1306,14 @@ when T_{i,j} > L (review). Item 6 is the statement with the horizon.
 **Item 1 in floating point.** The fourth review showed that a difference of prefix sums can lose all of its value:
 with a SAIL of q = 2⁻³⁰ (variance about 1.15·10¹⁸) early in a plan, adding a later variance of 2 did not change the
 stored prefix sum, so the remaining variance came out as 0 instead of 4 (review finding R4-2). The variances are no
-longer used. For the means, `_Plan.mean(a, b)` (ex2.py:1091–1097) returns m[b] − m[a] unless it is below 10⁻⁶ of m[b],
+longer used. For the means, `_Plan.mean(a, b)` (ex2.py:1093–1099) returns m[b] − m[a] unless it is below 10⁻⁶ of m[b],
 and then sums the step means of a..b−1 directly with `math.fsum`, which rounds the exact sum once. *Why this is enough
 (argued, not proved):* the prefix sums add b non-negative numbers, so each is within (b−1)·2⁻⁵³ of its exact value
 relative to its size, and a difference of at least 10⁻⁶ of that size is therefore within about 2.2·10⁻¹⁰·b of its
 exact value, relatively; below that, the direct sum is used. The step means themselves (1/s and so on) are rounded
 once.
 
-*Cost.* `_Plan.law` (ex2.py:1315–1445) asks `mean` for the segments between consecutive deliveries, i..j₁+1,
+*Cost.* `_Plan.law` (ex2.py:1326–1457) asks `mean` for the segments between consecutive deliveries, i..j₁+1,
 j₁+1..j₂+1, …, and adds them up; the segments are disjoint, so each step is re-summed at most once per law, and a law
 is computed once per plan, start and horizon (D.7). The running sums add non-negative numbers, so they add a
 relative rounding error of at most D·2⁻⁵³. Before the fifth review `_eval` re-summed the whole prefix for every
@@ -1296,7 +1329,7 @@ The value `-50.0` that `_Plan` uses for a step with survival 0 is never used. A 
 `cdrive` = ∞, and every macro of cost ∞ is dropped (Lemma C.2).
 
 **Corollary D.6 (what `_eval` uses: the plan's timing, and a lower bound under a recovery policy).** Fix a plan
-Π = (σ_a, …, σ_{n−1}) from position a, and the horizon L̂ ≥ 1 for which `_Plan.law(a, L̂)` (ex2.py:1315) computes the
+Π = (σ_a, …, σ_{n−1}) from position a, and the horizon L̂ ≥ 1 for which `_Plan.law(a, L̂)` (ex2.py:1326) computes the
 law that `_eval(Π, a, L)` reads, for every L ≤ L̂ (D.7). Let last = min(n, a + L̂) − 1: no step after it can be
 reached with L̂ steps left.
 
@@ -1305,7 +1338,7 @@ reached with L̂ steps left.
   where sv_j = P(E_{a,j}), and its expected reward is r̄_p·P(T_{a,j} ≤ L)·sv_j, because the reward index is uniform.
   For a goal step, G is collected with the same probability. The weights below replace sv_j by a larger number that
   counts the deliveries that a policy that does not stop at the first death still makes.
-- **What `_eval` uses for P(T_{a,j} ≤ L).** `_eval` (ex2.py:1689) and the re-pick test `_pfin` (ex2.py:1681) read the
+- **What `_eval` uses for P(T_{a,j} ≤ L).** `_eval` (ex2.py:1717) and the re-pick test `_pfin` (ex2.py:1709) read the
   law of the plan from start a that `_Plan.law` computes. Let n_j = j − a + 1 and r = L − n_j, the spare steps.
   1. **r < 0.** Every N_k ≥ 1, so T_{a,j} ≥ n_j > L and P(T_{a,j} ≤ L) = 0. The law lists only deliveries with
      n_j ≤ L̂, and `_eval` stops at the first delivery with n_j > L (every later one has n_j > L too); `_pfin`
@@ -1330,7 +1363,8 @@ the run.
   and its survival chance is `sdrive` = 1 − θ_k (`_Step.surv`). So the steps that can kill are decided by d > 0
   exactly, not by a rounded survival (R12-3).
 - *Segments.* A *segment* is a maximal run of steps from a, or from the step after a goal step, up to the next goal
-  step or the plan's end. end(k) is the last step of k's segment (`_Plan._end`).
+  step or the plan's end. end(k) is the last step of k's segment; the code finds e_k (below) by scanning from k
+  (`_Plan.seg_end`, ex2.py:1118).
 - *Movers.* A *move* of package q is a LOAD, UNLOAD or RESCUE of q (`_Step.mv` = q). For delivery j of q by truck t,
   the *movers* of q are the trucks with a move of q in j's segment before j.
 - *Needs.* For a truck z and a step x, write [z < x] for the event that z survives all its lethal steps of the
@@ -1341,12 +1375,12 @@ the run.
 - *Stopped deliveries.* Let k be a lethal step of truck u and e_k = min(end(k), last). A delivery j ∈ (k, e_k] of q
   is *stopped* by a death of u at k if it is by u or u has a move of q in (k, j). Let k⁺ be the last step in
   (k, e_k] with a delivery that is not stopped, and k⁺ = k if there is none.
-- *The rescue list* 𝒬_k (`rescue_at`, ex2.py:1116): the stopped deliveries that another truck can take over, in
+- *The rescue list* 𝒬_k (`rescue_at`, ex2.py:1127): the stopped deliveries that another truck can take over, in
   plan order, each (q, j, place): those of the packages inside u in β_k (place: inside u), and those of the packages
   that lie at a location ℓ in β_k and that no truck other than u moves in (k, k⁺] (place: ℓ). A stopped
   delivery that is in neither class is *lost*. g_k = e_k if step e_k is a goal step and no stopped delivery is lost,
   else none.
-- *Possible rescuers* (`rescuers`, ex2.py:1173): the trucks v ≠ u that are alive and on land in β_k, have a finite
+- *Possible rescuers* (`rescuers`, ex2.py:1177): the trucks v ≠ u that are alive and on land in β_k, have a finite
   action cost (s̃_v > 0), and have no step in (k, k⁺]. Its *list* is a prefix of 𝒬_k (below). The *rescue* of v:
   if its list has packages inside u, v drives d₀ roads along a shortest road route to u's place (`toward`, C.1)
   and RESCUEs those of them; then, for each package of its list in plan order, if it lies at ℓ, v drives to ℓ
@@ -1358,11 +1392,21 @@ the run.
   work budget admits it: the lethal steps are examined in plan order while the work counted so far is below
   `RES_WORK` + W, where W = n_L·L̂ − n_L(n_L − 1)/2 is the work of the law's own recursion (n_L = last − a + 1), and
   k is admitted if the counted work of its rescue still fits (D.7, *Cost*). This rule reads only Π, a and L̂, and on
-  my random problems it never refused a step for L̂ ≤ H (Part G item 22). Then the *chosen rescuer* v_k is, among the
-  possible rescuers whose rescue can deliver a package within L̂ steps, the first in truck order with the largest
-  expected rescue reward with L̂ steps left (`_rescue`, ex2.py:1225); if there is none, k has no chosen rescuer. Any
-  choice of rescuer, and any rule for which lethal steps are rescue steps that reads only Π, a and L̂, works for
-  Theorem D.6b: its proof uses only that the rescue items of a rescue step come from its chosen rescuer.
+  my random problems it never refused a step for L̂ ≤ H (Part G item 22). Then the *chosen rescuer* v_k is the one
+  that `_rescue` picks (ex2.py:1229): among the possible rescuers whose rescue can deliver a package within L̂ steps,
+  the first in truck order with the largest *score*. The score of v is the value, as computed in floating point, of
+  log Σ r̄·exp(lf)·min(1, cdf_end/2¹⁰⁰⁰) over the items of v's rescue (D.6.3) whose row is at most L̂ steps from a,
+  with r̄ the package's mean reward (G for the goal item), lf the item's log factor of D.6.3 without the part that
+  every rescuer of k shares (the logarithms of P(ℬ_k), of [u < k] and of θ_k, `lbase` in the code), and cdf_end the
+  last value of its stored time law, that is its chance with L̂ steps left; the logarithms are added with a
+  log-sum-exp, so no term underflows. If there is no such rescuer, k has no chosen rescuer. The score is not ψ's expected rescue
+  reward: the items' time law, like the credits', counts attempts for the steps between k and k⁺ that ψ skips
+  after the death (D.6.3, *Time*). The choice is a fixed function of Π, a and L̂, so ψ is well defined. Any choice
+  of rescuer, and any rule for which lethal steps are rescue steps that reads only Π, a and L̂, works for
+  Theorem D.6b: its proof uses only that the rescue items of a rescue step come from its chosen rescuer. (The
+  thirteenth version defined the choice by the expected rescue reward, which is not what the code computes, so the
+  theorem was stated for another policy, review finding R14-1; and it computed the score with exp(lf), which
+  underflows below 2⁻¹⁰⁷⁴, review finding R14-3.)
 
 **D.6.2 The recovery policy ψ.** From a state with key β_a, ψ walks the plan's steps k = a, a+1, …, last in order.
 
@@ -1375,8 +1419,8 @@ the run.
    walking up to step k⁺ (rule 2 does not apply while it is pending), then runs the rescue of v_k (if there is a
    chosen rescuer), and then stops. A rescue action whose package is not where the rescue expects it (inside u, at
    ℓ, inside v_k) is skipped; its drives are made in any case. If v_k is dead or a DRIVE kills it, ψ stops.
-4. *The end.* After step last, ψ stops. To *stop* is to send RESET until the run ends (RESET is always legal and
-   earns nothing).
+4. *The end.* After step last, ψ stops; if a rescue is pending (k⁺ can be last), it first runs the rescue as in
+   rule 3. To *stop* is to send RESET until the run ends (RESET is always legal and earns nothing).
 
 **Lemma D.6a (ψ is well defined).** Every action that ψ sends is legal. More precisely, while ψ walks the plan
 (rules 1 to 3), the state S before step k satisfies, with β_k the plan's key:
@@ -1414,7 +1458,7 @@ the run.
   are sent only when their package is where the rescue expects, and the RESCUEs and LOADs fit by the choice of the
   list. ∎
 
-**D.6.3 The weights** (`_Keep`, ex2.py:958; `_Plan.law`, ex2.py:1315; `_rescue`, ex2.py:1225). In exact arithmetic:
+**D.6.3 The weights** (`_Keep`, ex2.py:950; `_Plan.law`, ex2.py:1326; `_rescue`, ex2.py:1229). In exact arithmetic:
 
 - *Plain weight.* wd_j = P(𝒜_j): `_Keep` adds the logarithms of the survival chances of the lethal steps in each
   need (ls), and the needs of the goal are, per truck, the longest of its needs (`gcut`). lw0, the logarithm of
@@ -1437,7 +1481,7 @@ the run.
   with one stage per rescue action. Its chance with r spare steps for row j is its cdf at r + (j − k⁺) − i, since
   T_{a,k⁺} + N′_1 + … + N′_i ≤ L iff its failures are at most L − (k⁺ − a + 1) − i.
 - *The credit.* The credit of row j with r spare steps is the sum over its items of exp(lf)·cdf[r + shift]
-  (`_combine`, ex2.py:1035, with a common power of 2 as in D.7), and `_eval` adds r̄·(wd·pf + credit), capped at r̄
+  (`_combine`, ex2.py:1027, with a common power of 2 as in D.7), and `_eval` adds r̄·(wd·pf + credit), capped at r̄
   (the same for G with wg and the goal credit).
 
 **Theorem D.6b (the lower bound).** Assume (A-RNG) and exact arithmetic (A-FP). For every L ≤ L̂ and every option
@@ -1491,7 +1535,7 @@ the exact expected reward under follow (D.5): ψ is follow then.
 
 *The horizon.* ψ depends on L̂: the cut at last, and the chosen rescuer, are computed for the law's horizon. A law is
 computed once per (Π, a) for the largest horizon asked so far, and a law that the LRU cache dropped is computed again
-for the horizon asked then (`_law`, ex2.py:1665), so `_eval(Π, a, L)` can use laws of different L̂ at different times.
+for the horizon asked then (`_law`, ex2.py:1693), so `_eval(Π, a, L)` can use laws of different L̂ at different times.
 Every such value is a lower bound for its own ψ. For a fixed law, the values are non-decreasing in L (E.3). The
 candidate plans keep the one law of L̂ = H from step 0 that `_compute_V0` uses for every L (D.7).
 
@@ -1557,23 +1601,23 @@ P(F_c = t) = Σ_{u=0}^{t} P(F_{c−1} = u)·p·x^{t−u}. Call this g[t]. Then g
 g[t] = p·f_{c−1}[t] + x·Σ_{u=0}^{t−1} P(F_{c−1} = u)·p·x^{t−1−u} = p·f_{c−1}[t] + x·g[t−1]. Induction on c gives
 P(F_c = t) = f_c[t]. The recursion for index t reads only indices ≤ t. ∎
 
-*In the code* (`_Plan.law(a, L)`, ex2.py:1315–1445). It runs the recursion over the steps a, a+1, … of the plan, keeping
+*In the code* (`_Plan.law(a, L)`, ex2.py:1326–1457). It runs the recursion over the steps a, a+1, … of the plan, keeping
 after the c-th step only the indices t ≤ L − c (no more failures fit), and stops after the step that is L steps away.
 A step with x = 0 leaves the array unchanged. Since the ninth review it starts from f₀ = (2¹⁰⁰⁰, 0, 0, …)
 (LAW_SHIFT = 1000), so every stored number is 2¹⁰⁰⁰ times the chance; multiplying by a power of 2 is exact, so this
 changes no value that is a normal double either way, and it keeps chances down to 2⁻²⁰²² normal. After each
 delivery j (and after the last step) it stores the running sums cdf[r] = Σ_{t≤r} f_c[t] for r = 0..L − c, up to the
-first value ≥ 2¹⁰⁰⁰ (all later values are 2¹⁰⁰⁰ after the cap, `_cdf`, ex2.py:1448). It also stores, per
+first value ≥ 2¹⁰⁰⁰ (all later values are 2¹⁰⁰⁰ after the cap, `_cdf`, ex2.py:1460). It also stores, per
 delivery, the mean μ_j (summed between deliveries, D.5), the weight wd_j of D.6.3 (and wg_j at a goal step) as a
-significand and an exponent (`_wt`, ex2.py:1027), so that a weight below 2⁻¹⁰²² is not lost, and the rescue credits of
+significand and an exponent (`_wt`, ex2.py:1019), so that a weight below 2⁻¹⁰²² is not lost, and the rescue credits of
 the delivery and of its goal reward, if they have items: an array C and an exponent e such that the credit with r
-spare steps is 2^{e−1000}·C[r] (`_combine`, ex2.py:1035; C is stored until every item's cdf is past its end or at
-2¹⁰⁰⁰, and later values are the last one, `_cred`, ex2.py:1454). While it runs the recursion, it keeps the needs of
-D.6.1 in a `_Keep` (ex2.py:958), and at each rescue step it records the rescue; when the recursion has reached k⁺,
+spare steps is 2^{e−1000}·C[r] (`_combine`, ex2.py:1027; C is stored until every item's cdf is past its end or at
+2¹⁰⁰⁰, and later values are the last one, `_cred`, ex2.py:1466). While it runs the recursion, it keeps the needs of
+D.6.1 in a `_Keep` (ex2.py:950), and at each rescue step it records the rescue; when the recursion has reached k⁺,
 `_rescue` continues it with the rescue's stages, from the same array f, for each possible rescuer (D.6.3). The
-result is cached in the plan for that start and for every horizon up to L (`_law`, ex2.py:1665, keeps at most
+result is cached in the plan for that start and for every horizon up to L (`_law`, ex2.py:1693, keeps at most
 LAW_CACHE = 256 of them and LAW_WORDS words (B.6) besides the laws of the constructor's candidates from step 0, which
-`_prepare` computes once with L = H, ex2.py:1619). The values cdf, μ and wd do not depend on L at the indices
+`_prepare` computes once with L = H, ex2.py:1647). The values cdf, μ and wd do not depend on L at the indices
 that both compute; the credits do, through ψ (D.6, "The horizon").
 
 *Rounding (argued, not proved).* Every term of the recursion is ≥ 0, so there is no cancellation. While a stored
@@ -1585,10 +1629,10 @@ to stay within its relative bound plus about N·2⁻²⁰⁷⁴, but I have not 
 
 *From chance to value.* `_eval` never forms the chance as a double. For each term r·pf·w (a reward, the chance and a
 weight) it takes the significands and exponents of the three numbers (`frexp`; for a weight exp(lw) below about
-10⁻³⁰⁴ it splits lw into a multiple of ln 2 and a rest, `_wt`, ex2.py:1027; a credit 2^{e−1000}·C[r] enters as the
+10⁻³⁰⁴ it splits lw into a multiple of ln 2 and a rest, `_wt`, ex2.py:1019; a credit 2^{e−1000}·C[r] enters as the
 chance C[r] with the weight (1/2, e + 1)), multiplies the
 significands (all in [1/2, 1), so the products are normal and round with relative error 2⁻⁵³ each), and scales the
-result by the sum of the exponents with one final rounding (`_term`, ex2.py:1460). So each term adds a
+result by the sum of the exponents with one final rounding (`_term`, ex2.py:1488). So each term adds a
 relative error of at most about 2·2⁻⁵³ to the errors of r, pf and w, unless it is itself below 2⁻¹⁰²² in scaled
 units. Then the final scaling rounds a second time: the significand product already carries a relative error of at
 most 2·2⁻⁵³ + 2⁻¹⁰⁶, which is less than 2⁻¹⁰⁷⁴·(1 + 2⁻⁵³) in absolute terms for a term below 2⁻¹⁰²², and the
@@ -1615,14 +1659,15 @@ The eighth version bounded the lost value in scaled units only, which can be lar
 In my check against a brute-force convolution on 91,500 cases with 0 to 60 spare steps, the largest difference was
 8.9·10⁻¹⁶ (Part G), and the sixth review's chain gave 7.705·10⁻⁹, as the review computed.
 
-*Cost.* The first delivery at or after a is found by binary search (ex2.py:1361). Let n_L = min(n − a, L), the
+*Cost.* The first delivery at or after a is found by binary search (ex2.py:1372). Let n_L = min(n − a, L), the
 steps the law processes. The recursion costs O(L) per step with x > 0 and the running sums O(L) per delivery; the
 recursion updates at most W = n_L·L − n_L(n_L − 1)/2 values. The needs (`_Keep`, with Python dicts, whose operations
 take constant time on average) cost O(1) per lethal step and per move, and O(T) per delivery and per goal step (a
 delivery has at most T trucks in its needs). The rest is the rescues, and since the thirteenth commit the law counts
-their work as it goes (`used`, ex2.py:1364–1366 and 1384–1401, in units of one operation on a number or a dict entry, up to constant factors):
+their work as it goes (`used`, ex2.py:1375–1377 and 1395–1413, in units of one operation on a number or a dict entry, up to constant factors):
 
-- *Examining* a lethal step k: `rescue_at` scans the rest of the segment (e_k − k + 1 counted), and, if 𝒬_k is not
+- *Examining* a lethal step k: `seg_end` and `rescue_at` scan the rest of the segment (e_k − k + 1 counted; no
+  array over the whole plan is built, see below), and, if 𝒬_k is not
   empty, `rescuers` costs O(T·(P + |𝒬_k|²)) (for each truck its load and each prefix of 𝒬_k; T·(P + |𝒬_k|²)
   counted).
 - *A rescue step's work:* the snapshot of the needs and of the move records of the packages of 𝒬_k, O(T·|𝒬_k|);
@@ -1631,13 +1676,22 @@ their work as it goes (`used`, ex2.py:1364–1366 and 1384–1401, in units of o
   failure counts still kept at k⁺), the recursion over its actions up to the last such UNLOAD, i_v of them,
   Σ_{i ≤ i_v} (m⁺ − i), and the running sums of those items and their share of `_combine`, at most m⁺ per item and
   for the goal item. A rescuer with no UNLOAD before m⁺ adds nothing to any credit, and its recursion is not run.
+  `_combine` (ex2.py:1027) visits an item of row j with stage i only from its first index max(0, i + k⁺ − j) to
+  the row's last index L − (j − a), so at most m⁺ − i times (if i + k⁺ − j ≥ 0, the difference is exactly that;
+  otherwise j > k⁺ + i and L − (j − a) < m⁺ − i); its other cost is O(1) per index, and the visits of the first
+  item started cover the indices. Below the smallest first index the credit is 0 and is written as one block of
+  zeros, at most L − (j − a) numbers, which is the row's own term of W.
 
 Lethal steps are examined while `used` < `RES_WORK` + W, and a step becomes a rescue step only if `used` plus its
-rescue's work stays at most `RES_WORK` + W (D.6.1); `_rescue` skips a rescuer with no UNLOAD before m⁺ (ex2.py:1252–1255). So the rescues cost at most `RES_WORK` + W plus one examination,
+rescue's work stays at most `RES_WORK` + W (D.6.1); `_rescue` skips a rescuer with no UNLOAD before m⁺ (ex2.py:1259–1262). So the rescues cost at most `RES_WORK` + W plus one examination,
 and a law costs O(log D + n_L·(L + T) + `RES_WORK` + T·P²) for D deliveries, with `RES_WORK` = 500,000 (F.5). It holds
 O(L) numbers per row and per credit. Without the budget the rescues cost O(R·T·S·L) for R rescue steps and S the most
 actions of a rescue (S ≤ (2P + 1)·|𝓛|): on a road chain of 100 locations with 10 trucks and H = 600, one decision
-of the version without it took 26 s and the run did not finish in its time limit (F.4, C13-1).
+of the version without it took 26 s and the run did not finish in its time limit (F.4, C13-1). The thirteenth
+version undercounted two things (review findings R14-4 and R14-5): `_combine` visited every item at every index
+from 0, so with L = 104, j = 2, k⁺ = 100 and i = 3 it visited an item 102 times that the budget counted as 4; and
+the first call of `rescue_at` built an array of the segment ends of the whole plan, Θ(n) time and memory even for a
+law with L = 1 (a plan of 300,000 steps: 7.7 ms for `law(1, 1)`, now 0.03 ms; `repro14.py`).
 Before the seventh review the code scanned all deliveries before a, which the stated bound O((n − a)·L) did not count
 (review finding R7-3); the tenth version added an O(P) term without stating it (review finding R11-3). Until the
 thirteenth review the rescue chances came from tables that the model shared between laws (`rlaw`); the rescues of ψ
@@ -1672,11 +1726,11 @@ normal approximation. For a 5-step delivery across a ferry with q = 0.1 these we
 - **Candidates.** Let C = `self.cands`, the candidate plans that `_prepare` builds at K0: the full plan, single
   packages, "p first, then the rest", every prefix of a greedy chain by reward per step and of a greedy chain by fewest
   steps, and a greedy growth of subsets. |C| ≤ 5P.
-- **`_V(x)` (ex2.py:1649–1663).** It is 0 for x ≤ 0 and `V0[H]` for x ≥ H. For 0 < x < H, with i = ⌊x⌋ and
+- **`_V(x)` (ex2.py:1677–1691).** It is 0 for x ≤ 0 and `V0[H]` for x ≥ H. For 0 < x < H, with i = ⌊x⌋ and
   f = x − i, it is V0[i] if f = 0, and min(V0[i+1], V0[i] + f·(V0[i+1] − V0[i])) otherwise: the linear
   interpolation, written so that it is exact where `V0` is flat and non-decreasing in x also in floating point (E.3).
   Before the sixth review it was V0[i]·(1 − f) + V0[i+1]·f, which is neither (review finding R6-4).
-- **`_eval(Π, i, L)` (ex2.py:1689).** It returns (best, k⋆) over these options:
+- **`_eval(Π, i, L)` (ex2.py:1717).** It returns (best, k⋆) over these options:
   - **Option 0 (RESET now):** value V(L − 5).
   - **Option k ≥ 1 (stop after the k-th remaining delivery, at step j_k):** value
     Q_k = Σ_{m≤k} (min(r̄_m, r̄_m·(pf_m·wd_m + cr_m)) + [step j_m is a goal step]·min(G, G·(pf_m·wg_m + cg_m)))
@@ -1687,7 +1741,15 @@ normal approximation. For a 5-step delivery across a ferry with q = 0.1 these we
       reward with r_m = L − (j_m − i + 1) spare steps (0 if there is none), from the law of Π from i (D.6, D.7);
     - each product is formed by `_term` from significands and exponents (D.7), and each delivery's term (and each
       goal term) is capped at its reward, which in exact arithmetic changes nothing (Theorem D.6b);
-    - C_k = V(L − μ_k) if step j_k is a goal step, and C_k = V(L − μ_k − 5) otherwise.
+    - C_k = V(L − μ_k − 5) if step j_k is not a goal step. If it is, C_k = `_mix`(V(L − μ_k − 5), V(L − μ_k), p_k)
+      (ex2.py:1472), the value (1 − p_k)·V(L − μ_k − 5) + p_k·V(L − μ_k) computed exactly (with fractions) and
+      rounded once, where p_k = min(1, pf_k·wg_k + cg_k) is the goal chance of D.6, formed by `_term` with reward 1:
+      the free reset after the goal comes only with the goal, and otherwise the run needs a RESET. If the goal is
+      certain (p_k = 1, as in case D, where pf_k = 1, wg_k = 1 exactly and there is no credit), C_k = V(L − μ_k)
+      exactly. Before the fourteenth review C_k was V(L − μ_k) for every goal step, as if the goal were certain:
+      with H = 11, a sure delivery A worth 40, a delivery B worth 1 by a truck with d = 0.99 on another road piece,
+      and G = 1, the plan A, B, A was valued 80.02 against 80 for A, RESET, A, chosen, and earned 40.42 (review
+      finding R14-2). It is now valued 40.42, and the controller earns 80.00 (`repro14.py`, Part G).
 - **The tolerance.** k⋆ is the first option that beats the running best by more than ε = 10⁻⁹·unit (10⁻⁹ in the
   problem's units; unit = 2⁻ᵏ, §1.1), so ties go to the
   smaller k and to RESET, and best is the value of option k⋆. Every option value is ≤ best + ε: an option either
@@ -1697,7 +1759,7 @@ normal approximation. For a 5-step delivery across a ferry with q = 0.1 these we
   option, pf = 0 adds exactly 0 to the running sum, and the continuation is V at a point < 0, that is 0. So its value
   equals the running sum after the last delivery within L, which is at most the value of that delivery's option (its
   continuation is ≥ 0), hence at most best + ε. So (best, k⋆) is the same as if every option were evaluated.
-- **`_compute_V0` (ex2.py:1638).** V0[0] = 0, and for L = 1..H, V0[L] = max(0, max_{c∈C} best(c, 0, L), V0[L − 1]).
+- **`_compute_V0` (ex2.py:1666).** V0[0] = 0, and for L = 1..H, V0[L] = max(0, max_{c∈C} best(c, 0, L), V0[L − 1]).
 - **Exact option values.** Write true(Π, i, L) for the largest option value (no tolerance). So
   true − ε ≤ best ≤ true.
 
@@ -1724,7 +1786,8 @@ where the skip margin is 10⁻⁹·unit > 0; review finding R8-6.)
 *Proof (exact arithmetic).* By induction on L; V0[0] = 0 and V(x) = 0 for x ≤ 0. Option 0 is V(L − 5) ≤ V0[L − 1]
 ≤ (L − 1)·S. An option that stops after the k-th delivery, at plan position c_k = j_k − i + 1 ≤ L, adds k terms, each
 r̄·pf·wt + G·[goal]·pf·wg ≤ S, since pf·wt, pf·wg ≤ 1 (F.2) and a delivery's r̄ plus G is at most S; and k ≤ c_k. Its continuation
-is V at a point x ≤ L − μ_k ≤ L − c_k, because every step mean is ≥ 1 (E.2). For x > 0, V(x) ≤ V0[⌈x⌉] ≤
+is at most V at a point x ≤ L − μ_k ≤ L − c_k (at a goal step, `_mix` lies between its two arguments, so it is at
+most V(L − μ_k)), because every step mean is ≥ 1 (E.2). For x > 0, V(x) ≤ V0[⌈x⌉] ≤
 (L − c_k)·S by the induction hypothesis, since ⌈x⌉ ≤ L − c_k < L. So the option is ≤ c_k·S + (L − c_k)·S = L·S.
 Options beyond L are not larger (E.1). V0[L] is the max of these, 0 and V0[L − 1]. The skip test's ub is at most
 S + V0[H] ≤ (H + 1)·S, and its margin tol = 10⁻⁹·(unit + Σ_{feas} r̄ + G + V0[H]) is at most 10⁻⁹·(1 + (H + 1)·S). So
@@ -1766,16 +1829,23 @@ Moreover:
     weight as real numbers, and `ldexp` rounds it once to a double. Both roundings are monotone, so the term is
     non-decreasing in π and in ω.
   - *The weights and credits.* wd, wg, μ_m and the credit arrays are numbers of the fixed law; only the spare steps
-    r = L − c change with L. The credit C[r] (`_cred`, ex2.py:1454) is non-decreasing in r as computed. `_combine`
-    (ex2.py:1035) forms each C[r] as a sum, in the same order for every r, of terms coef·val(r + shift) with fixed
-    coef ≥ 0, where val is 0 below index 0, then the item's stored running sums, which are non-decreasing and below
+    r = L − c change with L. The credit C[r] (`_cred`, ex2.py:1466) is non-decreasing in r as computed. `_combine`
+    (ex2.py:1027) forms each C[r] as a sum, in the same order for every r, of terms coef·val(r + shift) with fixed
+    coef ≥ 0 (the items ordered by their first index max(0, −shift), then as given; an item is left out before its
+    first index, where its term is 0 and would come after every term included, so leaving it out changes no sum),
+    where val is 0 below index 0, then the item's stored running sums, which are non-decreasing and below
     2¹⁰⁰⁰, and then 2¹⁰⁰⁰ (from the first stored value ≥ 2¹⁰⁰⁰, after which storage stops; an item's cdf that is cut
     by the horizon covers every index r + shift with r < L̂ − c + 1, D.6.3). Every rounding is monotone, so C[r] does
     not fall. C is stored up to the first r at which every item is at 2¹⁰⁰⁰, and `_cred` returns its last value after
     that, which is the value the sum would have. So each delivery's term min(r̄, `_term`(r̄, pf, wd) +
     `_term`(r̄, C[r], (1/2, e + 1))) is non-decreasing in L, and so is each goal term, and all are ≥ 0. The terms are
     added in the same order for every L, and every rounding is monotone, so
-  the sum is non-decreasing in L; so is the continuation, V at a point that grows with L; and so is their rounded sum.
+  the sum is non-decreasing in L; so is the continuation, V at a point that grows with L, or at a goal step
+  `_mix`(b, a, p) with b = V(L − μ − 5) and a = V(L − μ) (here b ≤ a, since fl(fl(L − μ) − 5) ≤ fl(L − μ)), and p
+  non-decreasing in L (a sum of `_term`s with non-decreasing arguments, then a min with 1). `_mix` returns the exact
+  (1 − p)·b + p·a rounded once; for L₁ < L₂ the exact value changes by (1 − p₂)(b₂ − b₁) + p₂(a₂ − a₁) +
+  (p₂ − p₁)(a₁ − b₁) ≥ 0, and rounding is monotone, so this continuation is non-decreasing in L too; and so is the
+  rounded sum of the two.
   Options beyond L have the value of E.1 ("Deliveries beyond L"), which only grows when L does. The largest of
   non-decreasing values is non-decreasing.
 
@@ -1877,7 +1947,7 @@ the controller's expected total reward is ≥ V0[H] − (H+1)·ε ≥ W_C(H) −
 - **Decisions.** Number the decisions t = 0, 1, …. Let L_t be the steps left at decision t, and R_t the expected reward collected before it.
 - **The commitment Γ_t.**
   - If decision t returns RESET, Γ_t = V(L_t − 5).
-  - If it returns step i of plan Π, Γ_t = best(Π, i, L_t), from the final `_eval` call (ex2.py:1851), and then k⋆ ≥ 1.
+  - If it returns step i of plan Π, Γ_t = best(Π, i, L_t), from the final `_eval` call (ex2.py:1883), and then k⋆ ≥ 1.
   - At the end of the run, Γ = 0.
 - **Two claims.**
   - **(I)** Γ₀ ≥ V0[H] − ε.
@@ -1912,7 +1982,7 @@ the controller's expected total reward is ≥ V0[H] − (H+1)·ε ≥ W_C(H) −
   - Otherwise the next key is K0 and `goal_done` is set, so `_start_cycle(L_t − 1, keep)` runs with keep = (Π, i+1) when i+1 < |Π|. By (F2), Γ_{t+1} ≥ max(V0[L_t − 1], M) − ε, and R_{t+1} = R_t + r + G.
 - **Case 3: decision t returned the last step of Π, which is not a goal step.** By C.5(4) it is a delivery, so Γ_t = r̄ + V(L_t − 6).
   - At t+1 the key is not K0: the delivered package has π = −1, but in K0 it is lying.
-  - The plan is finished and not `full`. If V(L_t − 6) > 0, the controller returns RESET (ex2.py:1813–1817), so Γ_{t+1} = V(L_t − 6).
+  - The plan is finished and not `full`. If V(L_t − 6) > 0, the controller returns RESET (ex2.py:1845–1849), so Γ_{t+1} = V(L_t − 6).
   - Otherwise `_replan` runs. Every later branch ends with some Γ_{t+1} ≥ V(L_{t+1} − 5) = V(L_t − 6) by (F0).
   - Either way R_{t+1} + Γ_{t+1} ≥ R_t + r̄ + V(L_t − 6) = R_t + Γ_t.
   - If L_t = 1, Γ_t = r̄ and the run ends with R_end = R_t + r̄.
@@ -1953,9 +2023,9 @@ the approximations of F.3.
 ### F.1 Planner (affects plan quality only; plans are still sound by Part C)
 
 1. **Determinization.** Each random action is replaced by its expected number of attempts (Part D), plus a penalty of KAPPA·d/π per DRIVE or BOARD for the chance of death (`cdrive`, ex2.py:206). A cheapest plan in this deterministic model is not an optimal policy of the MDP in general. Success probabilities below PMIN = 10⁻¹² are planned as 0 (Part D, after D.2), so a truck or ferry that is only that unlikely to succeed is not used.
-2. **Weighted A\*.** The search uses weights > 1 and is guided by h = hand + mx′ + BETA·(sm′ − mx′) (ex2.py:472–532). Here mx′ and sm′ are the largest and the sum of per-package travel terms in which a package is charged as if one truck carried it all the way, at that truck's own costs, and a truck aboard a ferry is charged as if it stood at the ferry's port. The BETA term can count travel that packages share, and these terms can be too high (a hand-over to a cheaper truck, a truck already aboard) or too low, so h is not admissible. No bound on plan cost relative to the optimum is claimed.
+2. **Weighted A\*.** The search uses weights > 1 and is guided by h = hand + mx′ + BETA·(sm′ − mx′) (ex2.py:466–526). Here mx′ and sm′ are the largest and the sum of per-package travel terms in which a package is charged as if one truck carried it all the way, at that truck's own costs, and a truck aboard a ferry is charged as if it stood at the ferry's port. The BETA term can count travel that packages share, and these terms can be too high (a hand-over to a cheaper truck, a truck already aboard) or too low, so h is not admissible. No bound on plan cost relative to the optimum is claimed.
    - *Why the guide is not the exact bound.* Using the exact aboard rows of Lemma F.1 in the guide as well made the weighted search find a worse plan on one of my test maps (a full plan of 67.0 expected steps instead of 63.2, which cost one goal in a run of 200 steps). The guide only steers the search, so it was kept as before. It was also kept when hlow changed to least costs over trucks (Lemma F.1).
-3. **Pruning against the best plan so far** uses hlow = hand + mx, the second value of `h` (`g2 + hlow >= ub`, ex2.py:755). In the anytime loop, ub is the best cost found so far minus 10⁻⁶ (ex2.py:849), so a later search must find a strictly cheaper plan; without the margin, a later search could stop at the same plan, summed in another order. By Lemma F.1, hlow is admissible for every mix of trucks, so the pruning never removes a node from which a plan cheaper than ub can be reached. (The previous version proved this only for equal trucks; with different trucks its hlow could exceed the cheapest remaining cost, so the pruning could remove such nodes: review finding R2-2, Part G item 4.)
+3. **Pruning against the best plan so far** uses hlow = hand + mx, the second value of `h` (`g2 + hlow >= ub`, ex2.py:749). In the anytime loop, ub is the best cost found so far minus 10⁻⁶ (ex2.py:843), so a later search must find a strictly cheaper plan; without the margin, a later search could stop at the same plan, summed in another order. By Lemma F.1, hlow is admissible for every mix of trucks, so the pruning never removes a node from which a plan cheaper than ub can be reached. (The previous version proved this only for equal trucks; with different trucks its hlow could exceed the cheapest remaining cost, so the pruning could remove such nodes: review finding R2-2, Part G item 4.)
 4. **Search-space restrictions.** Completeness is not claimed for any of these:
    - the focus rule;
    - purposeful drive destinations only;
@@ -1989,7 +2059,7 @@ the carrying truck itself must disembark, at its own cost, before anything else 
 **Lemma F.1 (hlow is admissible, for any trucks).** For every node s of a search, hlow(s) ≤ c\*(s), the least cost of
 a search path from s to a goal node (C.3). The trucks may differ in s_t and d_t.
 
-*What hlow is* (ex2.py:472–532). hlow(s) = hand(s) + max over undelivered targets p of J_p(s), with:
+*What hlow is* (ex2.py:466–526). hlow(s) = hand(s) + max over undelivered targets p of J_p(s), with:
 
 - hand(s) = Σ_p H_p, where H_p = `cact[t]` if p is inside an alive truck t, and H_p = `hl[p]` = 2·min over
   t ∈ carriers[p] of `cact[t]` otherwise (p lies at a location, or is inside a dead truck); carriers[p] is the set of
@@ -2045,7 +2115,7 @@ So the pruning `g2 + hlow >= ub` never removes a node from which a plan cheaper 
   truck's costs, 12 (2 for the unload, 10 for five drives), while handing the package to the fast truck costs 9 (2 to
   unload, 1 to load, 5 to drive, 1 to unload). Now hand = 2 and J = 5, so the bound is 7.
 
-**Lemma F.2 (`lower_bound` and the replan skip test, for any trucks).** `lower_bound(key, tgt)` (ex2.py:763)
+**Lemma F.2 (`lower_bound` and the replan skip test, for any trucks).** `lower_bound(key, tgt)` (ex2.py:757)
 returns (lb_all, lb_one), where lb_all = Σ_p H⁰_p + max_p J⁰_p and lb_one = min_p (H⁰_p + J⁰_p) over the undelivered
 p ∈ tgt. H⁰ and J⁰ are defined like H and J in Lemma F.1, with these changes: `mdrive` and `mact` in place of `cdrive`
 and `cact` (no death penalty), the trucks U⁰ = the trucks alive in `key` with `mact` < ∞ in place of `live`, the
@@ -2063,7 +2133,7 @@ is), so every truck that acts in a plan has s_t > 0 and is in U⁰. Item 1 is (a
 the last delivery of tgt. For item 2, let q be the first package of tgt that the plan delivers: before that delivery
 the plan contains q's handling and q's journey, which have mean ≥ H⁰_q + J⁰_q ≥ lb_one. ∎
 
-**Corollary F.2 (the skip test loses nothing).** Assume (A-FP). `_replan` (ex2.py:1896–1927) computes
+**Corollary F.2 (the skip test loses nothing).** Assume (A-FP). `_replan` (ex2.py:1928–1959) computes
 
 ub = Σ_{p∈feas} r̄_p + max( V(L − lb_one − 5), [allp]·(G + V(L − lb_all)) ),
 
@@ -2086,7 +2156,8 @@ away, has value V(L − 5), which can be larger than ub; the test compares ub wi
   continuation is V(L − μ_k − 5) with μ_k ≥ μ_1 ≥ lb_one (Lemma F.2 item 2), and V(L − μ_k − 5) ≤ V(L − lb_one − 5)
   because V is non-decreasing (E.3; `_V` interpolates linearly between the entries of V0).
 - **A goal stop.** It needs every undelivered package delivered, and all of them are in `feas` by the first item, so
-  allp holds and μ ≥ lb_all (Lemma F.2 item 1). Its value adds G·pf·wg ≤ G and V(L − μ) ≤ V(L − lb_all).
+  allp holds and μ ≥ lb_all (Lemma F.2 item 1). Its value adds at most G, and its continuation is at most
+  V(L − μ) ≤ V(L − lb_all) (E.1: `_mix` is at most its larger argument).
 - **The test.** If ub < V(L − 5) − tol, every option k ≥ 1 above has value ≤ ub < V(L − 5), the value of option 0. ∎
 
 *Rounding (argued, not proved).* In double precision, ub and an option's value add the same kind of numbers in
@@ -2128,7 +2199,12 @@ value 12 existed, against 6 for RESET; it now plans, and the plan it picks has v
      roads only, so the last delivery has no rescue and the goal no credit, while the controller itself would replan
      with the second truck and the ferry. It now repeats a cycle of 3 deliveries and earns 107.1 against 133.4
      (Part G item 6). These are the largest losses I found on `randsuite.py`; on `rsfocus.py` 9 the controller earns
-     108.9 against 127.7 (130 paired seeds), from the takeover below. On the other hand the bound never values a
+     108.9 against 127.7 (130 paired seeds), from the takeover below. Since the fourteenth review the free reset
+     after a goal counts with ψ's goal chance p_k (items 3 and 4, E.1), which can be well below the controller's own
+     chance to reach the goal: on `randsuite.py` 4 the controller now earns 99.2 against 108.0 for the thirteenth
+     commit, and on `randsuite.py` 45 202.4 against 214.0 (130 paired seeds each, Part G item 6), because it
+     prefers shorter cycles to plans that reach the goal (on 30 of those seeds of problem 45, 0.10 goals per run
+     against 0.47). On the other hand the bound never values a
      delivery that no policy can make, which every heuristic credit from the seventh to the twelfth version did in
      some review example (F.4: P7-1, R8-2, R9-1, R9-2, R10-1, R11-1, R12-1, R12-2, R13-1 to R13-5).
    - *Heuristic choices inside ψ.* Any rescuer choice and any rule for when to rescue keep the bound valid, but they
@@ -2142,8 +2218,8 @@ value 12 existed, against 6 for RESET; it now plans, and the plan it picks has v
      +11.20 ± 4.71, 34 +8.80 ± 6.56), but on the same `rsfocus.py` problem it lost 18.7 ± 4.1 points over 100 paired
      seeds (107.6 against 126.3), and on all 60 `rsfocus.py` and 80 `randsuite.py` problems (30 and 6 paired seeds)
      the totals were within noise (−8.9 ± 11.2 and +4.2 ± 43.7 points). I kept the takeover because it did better on
-     the general random problems; this is a heuristic choice. The rescuer is the one with the largest expected
-     rescue reward with L̂ steps left.
+     the general random problems; this is a heuristic choice. The rescuer is the one that `_rescue` picks by its
+     computed score (D.6.1), a lower bound of its expected rescue reward.
    - *Before the thirteenth review* the weight was a tuned heuristic, sv + PSI·(…) with PSI = 0.5, which kept part
      of the reward of a delivery that a death could stop: from the seventh review on it needed 2 spare steps, from
      the eighth a possible rescuer, from the tenth only for deliveries that a death could stop, from the eleventh the
@@ -2152,15 +2228,15 @@ value 12 existed, against 6 for RESET; it now plans, and the plan it picks has v
      what any policy earns (F.4), and each fix was checked against the rewards on my random problems; the record of
      those checks is in Part G item 6 and in the twelfth version of this document.
 
-3. **Continuation at the mean.** The continuation is V(L − μ − 5) at the mean duration, not E[V(L − T − 5)], and it is not weighted by survival. V0 need not be concave, so no sign of this error is claimed.
-4. **After a death.** ψ counts what one rescue still delivers in the segment. What the controller itself does after a death (replan with the live trucks until the next RESET) is not modelled, and an option's continuation V is counted with weight 1 at its mean time also in the branches where ψ stopped after a missed goal or a rescue (item 3).
-5. **The candidate set C** is a heuristic choice. Choosing which packages to deliver before a RESET is like a knapsack problem, and C contains only some subsets and orders: the full plan, single packages, "p first, then the rest", greedy orders by expected reward per step (weighted with the plain weight wd of the package's first delivery in its plan, without rescue credits, since the steps left are not known there and a rescue's chance depends on them; formed by `_term` so that a weight below 2⁻¹⁰²² does not make the score 0; `_gscore`, ex2.py:1631; item 2) and by fewest steps, and a greedy growth of subsets. There is no guarantee that C contains the best one, even in case D. Example from the review (finding 8): three separate parts A, B and C with (steps, reward) = (4, 4), (4, 4) and (5, 6), and H = 8. A and B together are worth 8, but every candidate of the first version took C (6). The fewest-steps order now finds A then B; other examples can still defeat both greedy orders.
+3. **Continuation at the mean.** The continuation is V(L − μ − 5) at the mean duration, not E[V(L − T − 5)], and it is not weighted by survival, except that at a goal step the free reset counts with the goal's chance p_k and a RESET with 1 − p_k (E.1). V0 need not be concave, so no sign of this error is claimed.
+4. **After a death.** ψ counts what one rescue still delivers in the segment. What the controller itself does after a death (replan with the live trucks until the next RESET) is not modelled. An option that stops at a goal step counts the free reset with the goal's chance p_k and a RESET otherwise; an option that stops elsewhere counts a RESET in every branch; both at the mean time μ (item 3), also in the branches where a death ended the plan earlier (where V(L − μ − 5) can be too low) and in those where a rescue completes the goal after its extra actions, later than μ (where V(L − μ) is too high). Before the fourteenth review a goal option counted the free reset with weight 1 (review finding R14-2, E.1).
+5. **The candidate set C** is a heuristic choice. Choosing which packages to deliver before a RESET is like a knapsack problem, and C contains only some subsets and orders: the full plan, single packages, "p first, then the rest", greedy orders by expected reward per step (weighted with the plain weight wd of the package's first delivery in its plan, without rescue credits, since the steps left are not known there and a rescue's chance depends on them; formed by `_term` so that a weight below 2⁻¹⁰²² does not make the score 0; `_gscore`, ex2.py:1659; item 2) and by fewest steps, and a greedy growth of subsets. There is no guarantee that C contains the best one, even in case D. Example from the review (finding 8): three separate parts A, B and C with (steps, reward) = (4, 4), (4, 4) and (5, 6), and H = 8. A and B together are worth 8, but every candidate of the first version took C (6). The fewest-steps order now finds A then B; other examples can still defeat both greedy orders.
 6. **Other rules.** The re-pick rule with its constants 0.8, SWITCH_GAIN = 0.03 and REPICK_SHARE = 0.05, and the
-   feasibility filter (F.4 (b)). The re-pick rule (ex2.py:1824–1849) *checks* a plan at a decision whose key is not K0
+   feasibility filter (F.4 (b)). The re-pick rule (ex2.py:1856–1881) *checks* a plan at a decision whose key is not K0
    in two cases: at the first such decision of the plan's current use, and at every decision right after a failed
    attempt. A use starts when `_start_cycle` or `_replan` sets the plan (they clear the flag `checked`); a switch made
    by the re-pick, and a drift patch, continue the use. A *failed attempt* is recorded by the plan follower itself
-   (ex2.py:1791–1803), whatever the plan object or the earlier checks: the key equals the step's `before` (C.7 (b)), or
+   (ex2.py:1823–1835), whatever the plan object or the earlier checks: the key equals the step's `before` (C.7 (b)), or
    the ferry drifted and the step was patched (C.7 (c)).
    - **First check of a use.** It picks again only if the plan's best option is RESET (k⋆ = 0) or pfin < 0.8, where
      pfin = `_pfin` is the chance that the rest of the plan finishes in time (D.6). It switches to the best
@@ -2175,7 +2251,7 @@ value 12 existed, against 6 for RESET; it now plans, and the plan it picks has v
    - **Failures at K0.** A decision at K0 never runs this check; instead, if the last attempt failed there (which
      happens when the step that failed starts at K0, as the first step of a cycle or of the rest of a plan after a
      goal), `_start_cycle` chooses the next cycle again, with the rest of the current plan as one of the options
-     (ex2.py:1806–1811). Before the fifth review this happened only at `pi` = 0.
+     (ex2.py:1838–1843). Before the fifth review this happened only at `pi` = 0.
    - **Time.** Building candidates for a key that has none in the cache costs up to min(1.5 s, 0.2·left). The picks
      at a decision after a failure (also when it is the first check of the use) get only what is left of a share of
      5% of the time limit (`cap`), build nothing with less than 0.1 s, and do not cache candidates built with a
@@ -2378,6 +2454,13 @@ with small problems of my own (`repro12.py`); none is built from the Assignment 
 | R12-3 | A step counted as lethal when its rounded survival was below 1. With d = 2⁻⁵⁴ for B's truck in R12-2 the survival is 1.0, B counted as safe and A, B, C was valued 90.5; with d = 2⁻⁵² it was valued 77.5 and lost to 80. | **Fixed.** A step is lethal exactly when d > 0 (`_Step.kill`, D.6): both give 90.5 and earn 104.36. |
 | R12-4 | D.6 said that a positive rescue chance implies another truck, but a single sure truck got η = 1 (no death could stop its delivery). | **Fixed in the text.** D.6 now keeps deaths that cannot stop the reward (counted fully in Λ) apart from rescue chances, which are positive only with a possible rescuer; `repro12.py` shows the single truck's record (no truck with a death that can stop it, weight 1). |
 
+A thirteenth review of the next version (commit 80406d4) found five more cases where the heuristic credit valued a
+plan above what any policy earns (R13-1 to R13-5), a wrong value in D.6 (R13-6) and a duplicate distance matrix
+(R13-7); an independent check found a slowdown before the fix was pushed (C13-1). I reproduced them with small
+problems of my own (`repro13.py`); none is built from the Assignment 1 maps.
+
+| # | Problem | Status now |
+|---|---|---|
 | R13-1 | A death before the pickup was counted as harmless. Two identical trucks one road from the pickup, the destination 4 roads beyond, each DRIVE surviving with 0.5, H = 9, reward 100: the plan was scored 18.75 against a sure 12, though it is worth at most 4.6875, and the controller earned 4.75. | **Fixed by the redesign.** The weights are a lower bound for the recovery policy ψ (D.6, Theorem D.6b), under which the second truck takes the package over when the first dies before the pickup: the plan is scored 4.6875, the review's upper bound, the sure 12 is chosen, and the controller earns 12.00 over 2,000 seeds. |
 | R13-2 | The goal spent the same spare steps on two packages. H = 11; A worth 40 in 3 sure actions, then two packages worth 0 carried together across two roads (DRIVE survival 0.5), G = 128: A, then the goal, was scored 88 (true 72), above A, RESET, A (80). | **Fixed by the redesign.** ψ makes one rescue per segment, with its own time law (D.6): A, RESET, A (80) is the best option, and the controller earns 80.00 over 400 seeds. |
 | R13-3 | After a handoff, the dead truck was counted as its own rescuer (`helper` excluded only the delivering truck). H = 7, A hands the package to a sure B at the junction and dies there with 0.99: the weight was 0.01495 (true 1). | **Fixed by the redesign.** A's death on that DRIVE stops the delivery (A moves the package after it), and the rescuer is B, never the dead truck (`rescuers` skips it): B drives to A, RESCUEs, and drives the two roads to the destination within the 7 steps, so the weight is 0.01 + 0.99 = 1. |
@@ -2386,6 +2469,25 @@ with small problems of my own (`repro12.py`); none is built from the Assignment 
 | R13-6 | D.6 gave the R12-2 value as 103.37; it is 40 + 0.9901 + 144·0.43315 = 103.3637, which rounds to 103.36. | **Fixed in the text** (D.6, F.4 R12-2). The plan is now scored 103.36 by ψ. |
 | R13-7 | The constructor computed road distances twice (`rd` and `hop`). | **Fixed.** `hop` is gone; rescues use `rd`. |
 | C13-1 | Found by an independent check of this commit before it was pushed: `_rescue` ran the recursion for every possible rescuer at every rescue step, O(R·T·S·L) per law, also for rescues that cannot finish in time. On a road chain of 100 locations with 10 trucks and 10 packages (d = 0.001, H = 600) the constructor took 38 s (twelfth commit 3.5 s), one decision 26 s, and the run did not finish in its 320 s limit. | **Fixed.** A rescuer whose rescue cannot finish a delivery in time is not computed, and the work of a law on rescues is limited to `RES_WORK` beyond its own recursion (D.6.1, D.7). The run takes 20.4 s (twelfth commit 9.9 s), and on my random problems the laws are unchanged for horizons up to H (Part G item 22). |
+
+A fourteenth review of the next version (commit 2c7b7c8) found that D.6.1 defined ψ's rescuer differently from the
+code (R14-1), that a goal option's continuation assumed the goal certain (R14-2), an underflow in the rescuer ranking
+(R14-3), two costs that D.7 did not count (R14-4, R14-5) and a memory bound that left out the credits (R14-6). I
+reproduced them with small problems of my own (`repro14.py`, Part G item 23); none is built from the Assignment 1
+maps. An independent check of this commit before it was pushed found one more uncounted cost, four places where the
+text still disagreed with the code, and a slower `_compute_V0` (C14-1 to C14-3).
+
+| # | Problem | Status now |
+|---|---|---|
+| R14-1 | D.6.1 defined ψ's rescuer as the one with the largest expected rescue reward, but `_rescue` ranks by a lower bound whose time law also counts the steps that ψ skips after the death, so Theorem D.6b was stated for another policy. H = 12: a truck with d = 0.1 carries P1 (10) and P2 (9) across one road, then a sure truck on another road piece makes a 3-step delivery worth 0; backups S (capacity 1, sure) and Lg (capacity 2, d = 0.25) wait at the pickup. The code picks S (score 10 against 7.5); the stated ψ would pick Lg (14.25 against 10), under which P1 is worth 9.75, but its term was 10. | **Fixed in the text.** D.6.1 defines the choice as `_rescue`'s: the first possible rescuer with the largest computed score, a fixed function of Π, a and L̂. Under this ψ, P1's chance is 0.9 + 0.1·1 = 1, which is what the law gives (`repro14.py`); the proof of Theorem D.6b uses only that the items come from the chosen rescuer. |
+| R14-2 | At a goal step `_eval` added the whole continuation V(L − μ), as if the goal and its free reset were certain. H = 11, A (40, sure) and B (1, d = 0.99) on separate road pieces, G = 1: after A, completing B and A again was valued 80.02 against 80 for RESET and A, chosen, and the controller earned 40.42. | **Fixed.** A goal option's continuation is (1 − p)·V(L − μ − 5) + p·V(L − μ), with p the goal chance of D.6, computed exactly and rounded once (`_mix`, E.1); E.3 item 1 still holds in floating point, and with a certain goal (case D) nothing changes. A, B, A is now valued 40.42, and the controller earns 80.00 over 400 seeds. Rewards on my random problems: Part G item 6. |
+| R14-3 | The rescuer score used exp(lf), which underflows below 2⁻¹⁰⁷⁴: two backups whose chances are 2⁻¹⁰⁷⁸ and 2⁻¹¹⁴⁴ tie at 0, and the first in truck order, the worse one, is taken. | **Fixed** (scores are log-sum-exps). The review's example: P worth 2¹⁰⁷⁸ (a Python `int`, so the rewards are scaled by 2⁻⁸⁴, §1.1) carried 22 roads with survival 2⁻⁴⁹ per drive, backups with 2⁻⁵² (first in truck order) and 2⁻⁴⁹, H = 26, and Q worth 1.5 on another road piece. The thirteenth commit took the worse backup (credit 2⁻¹¹⁴⁴), valued P at 1.0 and chose Q; this one takes the better backup (credit 2⁻¹⁰⁷⁸), values P at 2.0 and chooses it (`repro14.py`). Without scaling (k = 0) an underflowed term is below 2¹⁰²⁴·2⁻¹⁰⁷⁴ = 2⁻⁵⁰, under the tie tolerance 10⁻⁹, but the tolerance is 10⁻⁹·2⁻ᵏ in stored units, so with scaled rewards it could change a decision. (My first reproduction wrote the reward as a float, which overflows, and wrongly concluded that the case could not arise; the independent check before pushing did not catch this, and I found it while writing Part G.) |
+| R14-4 | D.7 counted at most m⁺ visits per item for `_combine`, which visited every item at every index from 0: with L = 104, j = 2, k⁺ = 100 and i = 3, 102 visits for an item counted as 4. | **Fixed.** `_combine` visits an item only from its first index (D.7); the same example makes 2 visits. |
+| R14-5 | The first `rescue_at` call built an array of segment ends over the whole plan, Θ(n) time and memory, which D.7's bound in n_L = min(n − a, L) did not count. | **Fixed.** The array is gone; `seg_end` scans from k to e_k, which the budget already counted. A plan of 300,000 steps: `law(1, 1)` took 7.7 ms, now 0.03 ms. |
+| R14-6 | B.6 bounded the numbers of the kept candidate laws by |C|·P·(H + 1), but a row can hold three arrays (its time law and two credits): one 3-step delivery with H = 10 and a backup holds 24 numbers against 11. | **Fixed in the text.** B.6 gives |C|·(3P + 1)·(H + 1), which also counts `fin`. |
+| C14-1 | Found by an independent check before pushing: `rescue_at` tested whether a stopped package is inside the dead truck by scanning the step's tuple of carried packages, up to P comparisons per stopped delivery, which the budget did not count. A truck that carries p packages delivered after the cut and takes p more by a handoff: with P = 600 and the handoff 50 steps away, 4,680,000 comparisons against 46,626 counted. | **Fixed.** The test reads the package's place in the key, O(1), and the per-step tuples of carried packages are gone. The laws are identical to those of the version before this fix on 26,844 laws of my random problems. |
+| C14-2 | Found by the same check: F.3 item 2 still defined the rescuer by its expected reward; D.6.2 did not say that a pending rescue runs when k⁺ = last (rule 4 said that ψ stops after step last, and the theorem needs the rescue); D.6.1's score did not say that the code leaves out the part that all rescuers of k share; F.3 item 4 named only one direction of the continuation's error. | **Fixed in the text.** |
+| C14-3 | Found by the same check: `_mix` with `Fraction` cost 3 to 6 µs per call, so `_compute_V0` took up to 45% longer (my random problems with H = 500: 65 → 95 ms). | **Fixed.** `_mix` computes the same exactly rounded value with integers (0.7 µs; identical on 200,000 random inputs): 65 → 77 ms. |
 
 Since the thirteenth review, the rows above from P7-1 to R12-4 that end "still a heuristic" are superseded: the
 weights are no longer a heuristic credit but the lower bound of D.6 for ψ, and each of those examples is listed with
@@ -2445,21 +2547,21 @@ time in which a build is useful.
 ## Part G. Empirical checks (evidence, not proof)
 
 These checks use my own tools, run in-process against `ext_logistics.py`. They do not use the course checker. After
-the thirteenth review every check was rerun on the code in this commit, and only on problems I built myself: random
+the fourteenth review every check was rerun on the code in this commit, and only on problems I built myself: random
 problems from my own generators, and small hand-built problems for each review finding. None of the problems below is
 built from the Assignment 1 maps. (Versions before the third review also reported runs on those maps; they are not
 repeated here.)
 
-1. **Lemma A.4.** On 2,410 states, `_legal(S)` was compared with two references:
+1. **Lemma A.4.** On 2,402 states, `_legal(S)` was compared with two references:
    - the course's `ex2_random.legal_actions`;
    - the set of every syntactically valid action over the problem's IDs that `ext_logistics.step` accepts.
 
    The states came from random problems, played with a mix of the controller's own actions and random legal actions. There were 0 mismatches.
 2. **Theorem C.5, Lemma C.6 and Lemma E.5.** On the 600 problems of item 3, every candidate plan in C was checked. Each starts at K0, each step's `before` equals the previous step's `after`, every step changes the key, the last step is a delivery, and no goal step comes before the last step. Defects: 0.
 3. **Theorem E.6.** 600 random problems from my fuzz generator (item 5, H capped at 200) were made deterministic (s = 1, d = 0, q = 1) with one reward per package, so a run's reward equals its expectation. Runs with reward below V0[H] − 10⁻⁶: 0. The smallest slack was 0, so in some runs the bound is reached exactly.
-4. **Lemmas F.1 and F.2** (my script `hcheck.py`). Small random problems (3 to 9 locations, 2 or 3 trucks with different s and d, up to 2 ferries, 1 to 3 packages), from 1,800 seeds. In each, states were taken from the controller's own play and from random keys (packages inside random trucks with room, trucks aboard ferries, some trucks dead). For each state, the cheapest plan was found by the same search with h = 0 and weight 1 (a uniform-cost search over the same restricted moves), and compared with hlow; in the problems without death (d = 0, so plan costs equal stored means), also with lb_all and with lb_one (against the cheapest single-package plan). On 12,603 states: hlow above the cheapest plan 0 times, lb_all 0 times, lb_one 0 times. The same check on the second version (commit 091accd) found 19, 15 and 13 violations on the first 4,008 states.
-5. **Fuzzing.** 1,800 random odd problems (seeds 0–599, 1000–1599 and 2000–2599 of my generator: zero probabilities, dead-end maps, tiny horizons, heavy packages, ferries with many ports, H up to 500) produced 0 illegal actions, 0 exceptions and 0 fallback RESETs. The slowest run used 30% of its time limit while 3 other test processes shared the same 4 cores. The fuzz runs do not record each problem's time, so this round I timed alone the 23 largest of these problems (by locations × trucks × packages): the six slowest used 21–24% of their limits (the slowest: 47 locations, 5 trucks, 11 packages, 2 ferries, H = 100, 16.6 s of its 70 s, 5.0 s of them in the constructor), and the twelfth commit 21–27% on the same six (19.1 s on the slowest). That problem was also the slowest in earlier rounds, which timed the six slowest problems of the full runs: 16–32% for the twelfth commit (22.1 s on it then), and from 12–30% to 17–34% for the commits before. The searches stop on time budgets, so these shares vary by a few points from run to run. In the constructor, the laws of the candidates took at most 0.07 s and `_compute_V0` at most 0.03 s, on these six and on six more of the largest with H from 100 to 500 (my script `lawprep.py`).
-6. **Reward on random problems** (my scripts `randsuite.py`, `rspair.py` and `rsfocus.py`). 80 random problems with 8 to 30 locations, 2 to 4 trucks, 1 or 2 ferries where there are ports, 3 to 8 packages, three levels of noise and H ∈ {30, 60, 120}; 6 seeds each. The thirteenth commit against the twelfth (80406d4): geometric-mean ratio of mean rewards 0.981; 33 of the 80 problems gave identical mean rewards, 18 moved by less than 3%, and 29 by 3% or more (from −48% to +30%; in total −144.3 ± 83.8 points, the sum over problems, per seed). Rerun with 30 paired seeds (seeds 6 to 35, both versions at the same time with two processes each), the 12 that looked worst and the 4 that looked best gave in total −52.0 ± 22.1 points. Three losses are real or close to it: −26.30 ± 8.47 of 133.4 (`randsuite.py` 34), −12.33 ± 7.23 of 121.4 (problem 4) and −4.93 ± 2.72 of 158.0 (problem 19); the other 13 were within 1.7 standard errors (from −10.23 ± 10.51 of 222.7 to +2.93 ± 1.82 of 334.4), so 9 of the 12 that looked worst in the screen were within noise. Problems 34 and 4 are the cost of the conservative bound described in F.3 item 2: the controller prefers short cycles to a long goal plan that it would have finished by replanning. The twelfth commit against the eleventh (664a1a3): geometric-mean ratio of mean rewards 1.0025; 63 of the 80 problems gave identical mean rewards, 7 moved by less than 3%, and 10 by 3% or more (from −7.7% to +14.6%). Rerun with 30 paired seeds, the four of those 10 that were worse gave −2.77 ± 2.46 of 40, −9.23 ± 8.03 of 235, −3.77 ± 2.34 of 109 and +2.40 ± 4.31 of 303; on more paired seeds the first three gave −1.56 ± 1.37 (130 seeds), −2.57 ± 4.24 (130) and −1.01 ± 0.80 (230), each within 1.3 standard errors (I did not rerun the six that were better). The eleventh commit against the tenth (904f173): geometric-mean ratio of mean rewards 1.0035; 68 of the 80 problems gave identical mean rewards, 5 moved by less than 3%, and 7 by 3% or more (from −4.1% to +10.8%). Rerun with 30 paired seeds (the same seeds for both versions, both versions running at the same time), those 7 gave +0.00 (identical on all 30), +4.07 ± 3.88 of 125, +1.83 ± 1.30 of 74, −0.70 ± 1.07 of 41, +0.47 ± 0.88 of 61, −2.40 ± 4.31 of 305 and +0.20 ± 0.20 of 26, in total +3.5 ± 6.1 points, all within 1.5 standard errors. The tenth commit against the ninth (5dff90d): geometric-mean ratio 1.000; 77 of the 80 problems gave identical mean rewards, and 3 moved by less than 3% (+2.1%, −0.3% and −1.8%). Rerun with 30 paired seeds, the −1.8% one gave identical rewards on all 30, the +2.1% one on 29 (one seed +8, so +0.27 ± 0.27), and the −0.3% one differed on 4 seeds (−2.1 ± 1.3 of 131), all 4 lower, while two other test processes had started on the machine; rerun with only the two versions running, those 4 seeds gave identical rewards. The searches stop on time budgets, so the machine's load can change a plan; I read that difference as load, not as a change of the controller. Since few of these problems have a delivery that no other truck could rescue, I added in the ninth round a second generator (`rsfocus.py`): 60 random problems with 2 or 3 separate road pieces of 3 to 7 locations, each with one or two trucks of capacity 1 to 4 and one to three packages inside the piece, success chances from 0.6 to 1, death chances in {0, 0.05, 0.2, 0.5, 0.9}, G ∈ {0, 50, 200} and H ∈ {8, 15, 30, 60}; 30 paired seeds each. The thirteenth commit against the twelfth: 36 of the 60 identical, in total −20.4 ± 36.7 points. The four losses largest relative to their standard errors, −12.17 ± 7.04 of 125.5 (`rsfocus.py` 9), −7.30 ± 6.14 of 24.0 (15), −23.67 ± 23.25 of 316.4 (50) and −4.50 ± 4.50 of 61.4 (17), gave −20.73 ± 4.07, −4.24 ± 3.30, +17.09 ± 13.64 and +0.22 ± 2.21 on 100 more paired seeds: problem 9 is a real loss (all 130 seeds: −18.75 ± 3.53, 127.7 → 108.9), which comes from the takeover of lying packages in ψ (F.3 item 2), and the others are within 1.8 standard errors (problem 15 over 130 seeds: −4.95 ± 2.90). The largest gains were +6.87 ± 2.21 of 39.8 and +15.40 ± 8.93 of 228.6. The twelfth commit against the eleventh: 48 of the 60 identical, in total −1.23 ± 16.75 points; the largest loss was −11.57 ± 12.24 of 229 and the next −2.93 ± 3.11 of 226 and −2.33 ± 2.09 of 42, which gave +6.73 ± 7.10, −0.72 ± 0.83 and −0.48 ± 0.90 on 100 more paired seeds; the largest gain was +12.07 ± 6.61 (113.5 → 125.5). The eleventh commit against the tenth: 44 of the 60 identical, in total +27.5 ± 17.9 points (the sum over problems, per seed); the largest gains were +15.0 ± 12.5 (213.9 → 228.9) and +8.1 ± 3.2 (22.8 → 30.9), and the seven losses were each within 1.5 standard errors (from −2.80 ± 2.60 of 229 to −0.20 ± 2.63). The three losses largest relative to their standard errors, −2.10 ± 1.51, −0.70 ± 0.49 and −2.80 ± 2.60, gave +0.28 ± 1.56, +0.24 ± 0.29 and −0.10 ± 0.45 on 100 more paired seeds. The tenth commit against the ninth: 59 of the 60 identical, and the other −11.9 ± 14.0 of 226 (+2.6 ± 5.0 on 200 more paired seeds). The goal-only version of the tenth review's fix (F.3 item 2) gave the same: 59 identical on `rsfocus.py`, and the same moved problem. The ninth commit against the eighth (cc924dc): on the 80 problems geometric-mean ratio 0.9997, 79 identical, and the other moved by 2% (63.5 → 62.2) but was identical on all 30 paired seeds; on `rsfocus.py` 48 of the 60 identical; in total +114.1 ± 37.4 points (the sum over problems, per seed). The largest gains were +76.1 ± 10.3 (34.5 → 110.6) and +25.0 ± 8.2 (168.5 → 193.5). The largest loss was −24.7 ± 14.1 of 253.3, on a problem where the goal needs two deliveries by one truck with d = 0.2 and no rescuer; on 100 more paired seeds it gave −4.1 ± 6.8 (all 130: −8.9 ± 6.2, within 1.5 standard errors). The other five losses were each below 4 points and within 1.1 standard errors. The eighth commit against the seventh (7d8c91d): geometric-mean ratio 0.998; 75 of the 80 identical, 4 differed by less than 3%, and one was worse by more than 3% (26.5 → 21.7); rerun with 30 paired seeds: −1.4 ± 2.5, within 1 standard error (9 of the 30 seeds identical). The two problems that the first version of the eighth review's survival rule had lowered (F.3 item 2) gave identical rewards on all 30 paired seeds; that first version, on the 11 problems it moved, gave −15.8 ± 14.0 points in total. The seventh commit against the sixth gave a ratio of 0.9996 (62 identical, 4 better and 6 worse by more than 3%; these 10 and one more within 2 standard errors in the paired rerun, from −1.2 ± 2.8 to +3.3 ± 4.5, in total +0.04). The sixth commit against the fifth gave a ratio of 1.003 (77 identical, 2 better, both within 2 standard errors in the paired rerun), and the fifth against the fourth 1.001 (4 better, 7 worse, all 11 within 2 standard errors). After the fourth review, the same paired check showed why the switch margin is needed: on one problem, picking again after every failure without a margin lost 23.2 ± 6.6 points (307 → 284), and the 3% margin brought it to −5.6 ± 4.2. The slowest run of the 80 problems used 24.9% of its time limit, with 4 runs in parallel on the 4 cores.
+4. **Lemmas F.1 and F.2** (my script `hcheck.py`). Small random problems (3 to 9 locations, 2 or 3 trucks with different s and d, up to 2 ferries, 1 to 3 packages), from 1,800 seeds. In each, states were taken from the controller's own play and from random keys (packages inside random trucks with room, trucks aboard ferries, some trucks dead). For each state, the cheapest plan was found by the same search with h = 0 and weight 1 (a uniform-cost search over the same restricted moves), and compared with hlow; in the problems without death (d = 0, so plan costs equal stored means), also with lb_all and with lb_one (against the cheapest single-package plan). On 12,602 states: hlow above the cheapest plan 0 times, lb_all 0 times, lb_one 0 times. The same check on the second version (commit 091accd) found 19, 15 and 13 violations on the first 4,008 states.
+5. **Fuzzing.** 1,800 random odd problems (seeds 0–599, 1000–1599 and 2000–2599 of my generator: zero probabilities, dead-end maps, tiny horizons, heavy packages, ferries with many ports, H up to 500) produced 0 illegal actions, 0 exceptions and 0 fallback RESETs. The slowest run used 30% of its time limit while 3 other test processes shared the same 4 cores. The fuzz runs do not record each problem's time, so I timed alone the 23 largest of these problems (by locations × trucks × packages): the six slowest used 21–24% of their limits (the slowest: 47 locations, 5 trucks, 11 packages, 2 ferries, H = 100, 16.7 s of its 70 s, 5.3 s of them in the constructor); in the thirteenth round the thirteenth commit used 21–24% on the same six (16.6 s on the slowest) and the twelfth commit 21–27% (19.1 s). That problem was also the slowest in earlier rounds, which timed the six slowest problems of the full runs: 16–32% for the twelfth commit (22.1 s on it then), and from 12–30% to 17–34% for the commits before. The searches stop on time budgets, so these shares vary by a few points from run to run. In the constructor, the laws of the candidates took at most 0.07 s and `_compute_V0` at most 0.03 s, on these six and on six more of the largest with H from 100 to 500 (my script `lawprep.py`).
+6. **Reward on random problems** (my scripts `randsuite.py`, `rspair.py` and `rsfocus.py`). 80 random problems with 8 to 30 locations, 2 to 4 trucks, 1 or 2 ferries where there are ports, 3 to 8 packages, three levels of noise and H ∈ {30, 60, 120}; 6 seeds each. The fourteenth commit against the thirteenth (2c7b7c8): geometric-mean ratio of mean rewards 0.9977; 72 of the 80 problems gave identical mean rewards, 3 moved by less than 3%, and 5 by 3% or more (in total −17.00 ± 23.74 points per seed). Rerun with 30 paired seeds (seeds 6 to 35), the 8 that moved gave in total −29.67 ± 9.26 points: −10.83 ± 3.93 of 109.1 (`randsuite.py` 4), −14.80 ± 6.68 of 212.4 (45), −2.27 ± 1.49 of 106.7 (57), and the other five within 0.9 standard errors (from −1.53 ± 2.44 to +1.07 ± 1.24). On 100 more paired seeds, problems 4 and 45 are real losses (all 130 seeds: −8.81 ± 1.82, 108.0 → 99.2, and −11.60 ± 3.04, 214.0 → 202.4), and problem 57 is not (−0.52 ± 0.81). Both come from the goal chance in the continuation after a goal (E.1, F.3 item 2). On `rsfocus.py` (30 paired seeds) 56 of the 60 gave identical rewards, and the other four were within 1 standard error (from −0.27 ± 7.08 to +7.73 ± 7.73; in total +12.73 ± 14.26 points). The thirteenth commit against the twelfth (80406d4): geometric-mean ratio of mean rewards 0.981; 33 of the 80 problems gave identical mean rewards, 18 moved by less than 3%, and 29 by 3% or more (from −48% to +30%; in total −144.3 ± 83.8 points, the sum over problems, per seed). Rerun with 30 paired seeds (seeds 6 to 35, both versions at the same time with two processes each), the 12 that looked worst and the 4 that looked best gave in total −52.0 ± 22.1 points. Three losses are real or close to it: −26.30 ± 8.47 of 133.4 (`randsuite.py` 34), −12.33 ± 7.23 of 121.4 (problem 4) and −4.93 ± 2.72 of 158.0 (problem 19); the other 13 were within 1.7 standard errors (from −10.23 ± 10.51 of 222.7 to +2.93 ± 1.82 of 334.4), so 9 of the 12 that looked worst in the screen were within noise. Problems 34 and 4 are the cost of the conservative bound described in F.3 item 2: the controller prefers short cycles to a long goal plan that it would have finished by replanning. The twelfth commit against the eleventh (664a1a3): geometric-mean ratio of mean rewards 1.0025; 63 of the 80 problems gave identical mean rewards, 7 moved by less than 3%, and 10 by 3% or more (from −7.7% to +14.6%). Rerun with 30 paired seeds, the four of those 10 that were worse gave −2.77 ± 2.46 of 40, −9.23 ± 8.03 of 235, −3.77 ± 2.34 of 109 and +2.40 ± 4.31 of 303; on more paired seeds the first three gave −1.56 ± 1.37 (130 seeds), −2.57 ± 4.24 (130) and −1.01 ± 0.80 (230), each within 1.3 standard errors (I did not rerun the six that were better). The eleventh commit against the tenth (904f173): geometric-mean ratio of mean rewards 1.0035; 68 of the 80 problems gave identical mean rewards, 5 moved by less than 3%, and 7 by 3% or more (from −4.1% to +10.8%). Rerun with 30 paired seeds (the same seeds for both versions, both versions running at the same time), those 7 gave +0.00 (identical on all 30), +4.07 ± 3.88 of 125, +1.83 ± 1.30 of 74, −0.70 ± 1.07 of 41, +0.47 ± 0.88 of 61, −2.40 ± 4.31 of 305 and +0.20 ± 0.20 of 26, in total +3.5 ± 6.1 points, all within 1.5 standard errors. The tenth commit against the ninth (5dff90d): geometric-mean ratio 1.000; 77 of the 80 problems gave identical mean rewards, and 3 moved by less than 3% (+2.1%, −0.3% and −1.8%). Rerun with 30 paired seeds, the −1.8% one gave identical rewards on all 30, the +2.1% one on 29 (one seed +8, so +0.27 ± 0.27), and the −0.3% one differed on 4 seeds (−2.1 ± 1.3 of 131), all 4 lower, while two other test processes had started on the machine; rerun with only the two versions running, those 4 seeds gave identical rewards. The searches stop on time budgets, so the machine's load can change a plan; I read that difference as load, not as a change of the controller. Since few of these problems have a delivery that no other truck could rescue, I added in the ninth round a second generator (`rsfocus.py`): 60 random problems with 2 or 3 separate road pieces of 3 to 7 locations, each with one or two trucks of capacity 1 to 4 and one to three packages inside the piece, success chances from 0.6 to 1, death chances in {0, 0.05, 0.2, 0.5, 0.9}, G ∈ {0, 50, 200} and H ∈ {8, 15, 30, 60}; 30 paired seeds each. The thirteenth commit against the twelfth: 36 of the 60 identical, in total −20.4 ± 36.7 points. The four losses largest relative to their standard errors, −12.17 ± 7.04 of 125.5 (`rsfocus.py` 9), −7.30 ± 6.14 of 24.0 (15), −23.67 ± 23.25 of 316.4 (50) and −4.50 ± 4.50 of 61.4 (17), gave −20.73 ± 4.07, −4.24 ± 3.30, +17.09 ± 13.64 and +0.22 ± 2.21 on 100 more paired seeds: problem 9 is a real loss (all 130 seeds: −18.75 ± 3.53, 127.7 → 108.9), which comes from the takeover of lying packages in ψ (F.3 item 2), and the others are within 1.8 standard errors (problem 15 over 130 seeds: −4.95 ± 2.90). The largest gains were +6.87 ± 2.21 of 39.8 and +15.40 ± 8.93 of 228.6. The twelfth commit against the eleventh: 48 of the 60 identical, in total −1.23 ± 16.75 points; the largest loss was −11.57 ± 12.24 of 229 and the next −2.93 ± 3.11 of 226 and −2.33 ± 2.09 of 42, which gave +6.73 ± 7.10, −0.72 ± 0.83 and −0.48 ± 0.90 on 100 more paired seeds; the largest gain was +12.07 ± 6.61 (113.5 → 125.5). The eleventh commit against the tenth: 44 of the 60 identical, in total +27.5 ± 17.9 points (the sum over problems, per seed); the largest gains were +15.0 ± 12.5 (213.9 → 228.9) and +8.1 ± 3.2 (22.8 → 30.9), and the seven losses were each within 1.5 standard errors (from −2.80 ± 2.60 of 229 to −0.20 ± 2.63). The three losses largest relative to their standard errors, −2.10 ± 1.51, −0.70 ± 0.49 and −2.80 ± 2.60, gave +0.28 ± 1.56, +0.24 ± 0.29 and −0.10 ± 0.45 on 100 more paired seeds. The tenth commit against the ninth: 59 of the 60 identical, and the other −11.9 ± 14.0 of 226 (+2.6 ± 5.0 on 200 more paired seeds). The goal-only version of the tenth review's fix (F.3 item 2) gave the same: 59 identical on `rsfocus.py`, and the same moved problem. The ninth commit against the eighth (cc924dc): on the 80 problems geometric-mean ratio 0.9997, 79 identical, and the other moved by 2% (63.5 → 62.2) but was identical on all 30 paired seeds; on `rsfocus.py` 48 of the 60 identical; in total +114.1 ± 37.4 points (the sum over problems, per seed). The largest gains were +76.1 ± 10.3 (34.5 → 110.6) and +25.0 ± 8.2 (168.5 → 193.5). The largest loss was −24.7 ± 14.1 of 253.3, on a problem where the goal needs two deliveries by one truck with d = 0.2 and no rescuer; on 100 more paired seeds it gave −4.1 ± 6.8 (all 130: −8.9 ± 6.2, within 1.5 standard errors). The other five losses were each below 4 points and within 1.1 standard errors. The eighth commit against the seventh (7d8c91d): geometric-mean ratio 0.998; 75 of the 80 identical, 4 differed by less than 3%, and one was worse by more than 3% (26.5 → 21.7); rerun with 30 paired seeds: −1.4 ± 2.5, within 1 standard error (9 of the 30 seeds identical). The two problems that the first version of the eighth review's survival rule had lowered (F.3 item 2) gave identical rewards on all 30 paired seeds; that first version, on the 11 problems it moved, gave −15.8 ± 14.0 points in total. The seventh commit against the sixth gave a ratio of 0.9996 (62 identical, 4 better and 6 worse by more than 3%; these 10 and one more within 2 standard errors in the paired rerun, from −1.2 ± 2.8 to +3.3 ± 4.5, in total +0.04). The sixth commit against the fifth gave a ratio of 1.003 (77 identical, 2 better, both within 2 standard errors in the paired rerun), and the fifth against the fourth 1.001 (4 better, 7 worse, all 11 within 2 standard errors). After the fourth review, the same paired check showed why the switch margin is needed: on one problem, picking again after every failure without a margin lost 23.2 ± 6.6 points (307 → 284), and the 3% margin brought it to −5.6 ± 4.2. The slowest run of the 80 problems used 24.9% of its time limit, with 4 runs in parallel on the 4 cores.
 7. **Lemmas D.7 and D.8** (my script `ptimecheck3.py`). 1,500 random sets of 1 to 12 steps, each step's success chance drawn from {1, 0.99, 0.9, 0.5, 0.3, 0.1, 0.05} or uniform on [0.01, 0.99], compared with a brute-force convolution of the geometric failure counts. On 91,500 cases with 0 to 60 spare steps the largest difference was 8.9·10⁻¹⁶. For each set the chance was evaluated for every L from 0 to 60 spare steps: it fell somewhere as L grew in 0 sets. On the sixth review's mixed chain (item 13) the chance is 7.705·10⁻⁹, as by the brute force. For comparison, on my earlier random step sets (`ptimecheck.py`, `ptimecheck2.py`) the fifth commit's negative binomial approximation was off by at most 0.041 with 9 to 60 spare steps, and the fourth commit's normal approximation by up to 0.134; the latter fell as L grew in 477 of 1,500 sets.
 8. **The first review's counterexamples** (my script `repro.py`, small problems built for each finding). Rerun on this version; the results did not change:
 
@@ -2478,7 +2580,7 @@ repeated here.)
    | Finding | Second version (091accd) | This version |
    |---|---|---|
    | R2-1: H = 4, sure delivery worth 1 against a 5-step one worth 10 | V0[4] = 1.444, first action loads the 10, mean reward 0 over 50 seeds | V0[4] = 1, first action loads the 1, mean reward 1 (optimal) |
-   | R2-2: package in a slow truck (s = 0.5) next to a fast one, goal 5 edges away | `lower_bound` 12 (cheapest plan 9); with 16 steps left the skip test skipped planning | `lower_bound` 7; a plan is made, with `_eval` value 11.99 against 6 for RESET |
+   | R2-2: package in a slow truck (s = 0.5) next to a fast one, goal 5 edges away | `lower_bound` 12 (cheapest plan 9); with 16 steps left the skip test skipped planning | `lower_bound` 7; a plan is made, with `_eval` value 11.98 against 6 for RESET |
    | R2-3: H = 8, packages worth 10, 10 and 8 to one place, two unloads fit | V0[8] = 18, reward 18 | V0[8] = 20, reward 20 (optimal) |
    | R2-4: a truck carries a package for a place on its way; later parts of candidates are planned after that place | the package delivered on the way was passed to `plan` as a target | none passed |
 
@@ -2542,13 +2644,15 @@ repeated here.)
 
    The memory that `law` counts (B.6) was compared with what the laws hold, counted object by object (`memwalk.py`:
    `sys.getsizeof` of each object reachable from the law that the model does not hold, rounded up to 16-byte
-   blocks). With the thirteenth commit's laws: on 300 laws of my own synthetic plans (a SAIL, then 0 to 400
+   blocks). With the fourteenth commit's laws: on 300 laws of my own synthetic plans (a SAIL, then 0 to 400
    deliveries with various chances, horizons 5 to 500; `lawmem.py`) the laws held at most 0.57 of 8·words for one
-   law and 0.53 in total; on 14,268 laws of the candidate plans of my random problems (`lawmem4.py`: the problems of
-   `randsuite.py`, `rsfocus.py` and `rhocheck.py`, starts 0 and random, horizons H, H/2, 10 and 3H, 16,094 rescue
-   credits in all) at most 0.61 for one law and 0.48 in total; and on 267 laws of long plans made by repeating a
+   law and 0.53 in total; on 14,264 laws of the candidate plans of my random problems (`lawmem4.py`: the problems of
+   `randsuite.py`, `rsfocus.py` and `rhocheck.py`, starts 0 and random, horizons H, H/2, 10 and 3H, 15,988 rescue
+   credits in all) at most 0.60 for one law and 0.48 in total; and on 267 laws of long plans made by repeating a
    full candidate plan of those problems 5 to 60 times (up to 1,200 steps, many rescue steps and short cdfs,
-   horizons 3 to the plan's length; `lawmem5.py`, 4,052 credits) at most 0.81 and 0.54 in total. The twelfth
+   horizons 3 to the plan's length; `lawmem5.py`, 2,851 credits) at most 0.79 and 0.55 in total. The thirteenth
+   commit's laws gave at most 0.61 and 0.81 on the last two sets (the thirteenth version of this item said 4,052
+   credits for the last set; rerun, that commit gives 2,851 there too). The twelfth
    commit's laws gave at most 0.65, 0.76 and 0.77 on the comparable sets (its record constants of that round's first
    version gave 0.90 and 0.91). Earlier rounds measured with tracemalloc: it counts
    objects that CPython's free lists keep after the law's temporary bookkeeping is freed, and misses objects that a
@@ -2639,9 +2743,12 @@ repeated here.)
     it would count as a violation only if the computed value exceeded that mean by more than 5/N of all the plan's
     rewards, N the number of runs (what 5 more runs earning everything would add). None did. The version without the
     takeover of lying packages (F.3 item 2) gave the same on these sets (largest 2.76 standard errors on `gen_b`, and
-    the same plan on `rsfocus.py`). An independent check of this version (F.4, C13-1) simulated its ψ with its own
+    the same plan on `rsfocus.py`). An independent check of the thirteenth commit (F.4, C13-1) simulated its ψ with its own
     code on about 1,500 more random problems (about 12,000 checks, also from random starts and after an automatic
-    reset) and found no violation.
+    reset) and found no violation. Rerun on the fourteenth commit (ψ's rescuer as `_rescue` picks it, D.6.1), both
+    sets gave the same numbers. The independent check of the fourteenth commit (F.4, C14-1) simulated ψ with its own
+    code in 8,129 settings (plans, starts and horizons of its own random problems): the largest excess was 3.4
+    standard errors, and it reported no violation.
 22. **The work budget of the laws** (my scripts `lawcmp.py`, `lawwork.py` and `perf13.py`). On the candidate plans
     of my random problems (`randsuite.py`, `rsfocus.py` and `gen_b` of `rhocheck.py`; starts 0 and random, horizons
     H, H/2, 10 and 3H), 26,844 laws: without the budget they equal those of the version before it in all 26,844
@@ -2652,7 +2759,30 @@ repeated here.)
     with H = 600, 20.4 s of the 320 s limit (worst decision 1.8 s; the twelfth commit 9.9 s; this commit without the
     budget 38 s in the constructor and only 134 of the 600 steps in 200 s, with one decision of 26 s); with
     H = 1000, 43.6 s of 520 s (twelfth commit 20.1 s); with d = 0.05 and H = 600, 34.6 s of 320 s (16.5 s); and on a
-    chain of 50 locations with d = 0.01 and H = 300, 10.9 s of 170 s (3.8 s).
+    chain of 50 locations with d = 0.01 and H = 300, 10.9 s of 170 s (3.8 s). Rerun on the fourteenth commit: the
+    budget changes the same 12 laws, and the counted rescue work for horizons up to H is again at most 267,030; on
+    the stress problems, each run alone and the thirteenth commit right after it, H = 600 took 20.7 s (thirteenth
+    commit 20.8 s), H = 1000 47.9 s (44.7 s; the two runs took different paths, 990 and 985 decisions), d = 0.05
+    35.1 s (34.8 s), and the chain of 50 locations 11.4 s (11.3 s).
+
+23. **The fourteenth review's findings** (my script `repro14.py`; each problem built for its finding):
+
+   | Finding | Thirteenth version (2c7b7c8) | This version |
+   |---|---|---|
+   | R14-1: H = 12; X (d = 0.1, capacity 2) carries P1 (10) and P2 (9) across one road; backups S (capacity 1, sure) and Lg (capacity 2, d = 0.25) at the pickup; a sure 3-step delivery worth 0 elsewhere | `_rescue` picks S, but D.6.1 defined ψ's rescuer as Lg (largest expected rescue reward) | the same choice, now ψ's by definition (D.6.1); rows with 12 steps left: P1 1.0 (ψ with S: 0.9 + 0.1·1), P2 0.9 |
+   | R14-2: H = 11; A (40, sure) and B (1, d = 0.99) on separate road pieces, G = 1, no backups | A, B, A (after the goal's free reset) valued 80.02 against 80 for A, RESET, A, chosen; mean reward 40.42 over 400 seeds | A, B, A valued 40.42; A, RESET, A chosen; mean reward 80.00 over 2,000 seeds |
+   | R14-3: P worth 2¹⁰⁷⁸ (an `int`; scale 2⁸⁴) across 22 roads with survival 2⁻⁴⁹ per drive, backups with 2⁻⁵² and 2⁻⁴⁹, H = 26; Q worth 1.5 elsewhere | the worse backup (credit 2⁻¹¹⁴⁴); P valued 1.0, Q chosen | the better backup (credit 2⁻¹⁰⁷⁸); P valued 2.0 and chosen |
+   | R14-4: a 101-step plan, a rescue item at step 2 with a credit of 102 values, L = 104 | `_combine` visited the item 106 times (D.7 counted 4) | 2 visits |
+   | R14-5: `law(1, 1)` on plans of 3,000, 30,000 and 300,000 steps | 0.12, 0.79 and 7.73 ms (an array of segment ends over the whole plan) | 0.01, 0.01 and 0.03 ms, no array |
+   | R14-6: one 3-step delivery with a backup, H = 10 | the candidate's law holds 24 numbers; B.6 counted 11 | the same 24; B.6 now counts (3P + 1)·(H + 1) = 44 |
+
+   The independent check before pushing (F.4 C14-1 to C14-3) found an uncounted scan in `rescue_at` (a plan with
+   P = 600 and a handoff 50 steps away: 4,680,000 comparisons against 46,626 counted; now O(1) per package, and the
+   laws are unchanged on 26,844 laws of my random problems), text that still disagreed with the code, and a slower
+   `_compute_V0` (65 → 95 ms on my random problems with H = 500, now 77 ms). Against the thirteenth commit, the
+   laws of the candidate plans of my random problems (the 26,844 of item 22) differ by more than 10⁻¹² relative in
+   one: two rescuers have the same score, and the thirteenth commit's rounding (41.624999999999744 against
+   41.624999999999915) picked the second, while the log-sum-exp gives both the same value and picks the first.
 
 ---
 
@@ -2680,7 +2810,7 @@ repeated here.)
 | `_term`, `_wt` | a term r·pf·w formed from significands and exponents, and a weight exp(lw) as a significand and exponent (D.7) |
 | ψ, L̂ | the recovery policy of D.6.2 (`_Plan.law` values it), and the horizon of the law that defines it |
 | lethal step, θ_k | a DRIVE or BOARD of a truck with d > 0; its kill chance (`kdrive`, `_Step.kill`) (D.6.1) |
-| segment, end(k), e_k | from a or a goal step to the next goal step (`_Plan._end`); e_k = min(end(k), last) |
+| segment, end(k), e_k | from a or a goal step to the next goal step; e_k = min(end(k), last) (`_Plan.seg_end`) |
 | [z < x], needs, 𝒜_j, ℬ_j | truck z survives its lethal steps of the segment before step x; the needs of a delivery and of a goal; the plain event of row j and of reaching its segment (`_Keep`: `ls`, `mov`, `gcut`, `dreq`, `lw0`) (D.6.1) |
 | stopped, k⁺, 𝒬_k, g_k | the deliveries a death at k stops; the last delivery after k that it does not stop; the stopped deliveries another truck can take over, with their places; the goal step if none is lost (`_Plan.rescue_at`) (D.6.1) |
 | possible rescuers, rescue step, v_k | `_Plan.rescuers`; a lethal step with 𝒬_k ≠ ∅ and a possible rescuer that the work budget admits (`used`, `budget` and `RES_WORK` in `_Plan.law`; `_Keep.elig`); the chosen rescuer (`_Plan._rescue`) (D.6.1) |

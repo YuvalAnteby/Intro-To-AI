@@ -27,7 +27,9 @@ How it works:
   3. Acting. The controller follows the chosen plan. A failed action is simply repeated (nothing
      changed). A drifted ferry sails again. A dead truck triggers replanning from the current state.
      At every step the value of continuing is compared with RESET, using the probability of finishing
-     each delivery in the steps left. After the goal is reached, the next cycle is chosen again.
+     each delivery in the steps left, and a lower bound on the chance that truck deaths do not stop it
+     (another truck can take over a dead truck's packages). After the goal is reached, the next cycle
+     is chosen again.
   4. Safety. Every returned action is checked against the legal actions of the state; if it is not
      legal, or anything fails, RESET (always legal) is returned instead. Searches have deadlines and
      memory caps, and the controller uses at most SAFETY of the time limit.
@@ -47,8 +49,6 @@ INF = float("inf")
 
 KAPPA = 4.0         # extra plan cost (in steps) per expected truck death
 BETA = 0.35         # how much of the movement of the other packages the heuristic adds
-PSI = 0.5           # value kept from a delivery that a truck death would have stopped
-RESCUE_STEPS = 2    # spare plan steps that keeping that value needs (a RESCUE, and the failed move again)
 SAFETY = 0.45       # share of the time limit this controller allows itself
 RESET_STEPS = 5
 MAX_NODES = 250000    # nodes one search may store (memory)
@@ -57,13 +57,9 @@ SWITCH_GAIN = 0.03  # after a failed attempt, switch only to a plan worth this m
 PMIN = 1e-12        # success probabilities below this are planned as 0 (their moments would overflow)
 LAW_CACHE = 256     # laws of plans (see _Plan.law) kept besides those of the constructor's candidates
 LAW_WORDS = 2000000  # and at most this many 8-byte words of them (see _Plan.law), besides the newest
-WORDS_ROW = 52      # words counted for one row of a law besides its numbers (an over-estimate, see _Plan.law)
-CRED_WORDS = 18     # words counted for a credit record of a row, besides its entries (see _Plan.law)
-ENTRY_WORDS = 24    # words counted for one entry (sv, free, pairs) of a credit record, besides its pairs
-PAIR_WORDS = 20     # words counted for one (mass, items) pair of an entry, besides its items
-ITEM_WORDS = 13     # words counted for one (steps, table) item of a pair (the tables are shared)
-RES_REL = 1e-12     # a rescue law (_Model.rlaw) is stored until it is this close to its limit (relative)
-RES_MAX = 100000    # and at most this long (later values are the last one)
+WORDS_ROW = 72      # words counted for one row of a law besides its arrays (an over-estimate, see _Plan.law)
+CRED_WORDS = 28     # words counted for a rescue credit of a row besides its numbers (see _Plan.law)
+RES_WORK = 500000   # work a law may spend on rescues besides that of its own recursion (see _Plan.law)
 VAL_MAX = 2.0 ** 1000  # rewards are scaled (by a power of 2) so that 2 (H + 1) (sum of means + G) stays below this
 TINY = 2.0 ** -1022   # the smallest normal double: no positive mean reward is scaled below it
 LAW_SHIFT = 1000    # laws of failures are computed times 2**LAW_SHIFT, so chances down to 2**-2022 stay normal
@@ -214,10 +210,6 @@ class _Model:
                 self.sdrive.append(0.0)
                 self.kdrive.append(0.0)         # never planned (cdrive is infinite)
                 self.cdrive.append(INF)
-        # rescue laws for the survival credit (rlaw, rescue), built when first needed
-        self.rlen = min(int(game.horizon) + 2, RES_MAX)
-        self._rlaws, self._resc = {}, {}
-        self.r0 = _Rescue(self, ())     # no possible rescuer
         # A failed SAIL{f,a,c} leaves the ferry at a uniform port of P_f - {c}. With 3 or more ports, aiming at
         # a third port c reaches the wanted port b w.p. (1-q)/(|P_f|-1), which beats q when q < 1/|P_f|.
         self.csail, self.vsail, self.aim = [], [], []
@@ -255,23 +247,6 @@ class _Model:
         for ps in self.fports:
             ports.update(ps)
         self.relay = frozenset(deg3 | ports)
-
-        # the least number of DRIVEs between two locations over roads alone, and n if there is no such route (more
-        # than any road route needs); only the survival credit of _eval uses it (a heuristic)
-        self.hop = []
-        for src in range(n):
-            h = [n] * n
-            h[src] = 0
-            front = [src]
-            while front:
-                nxt = []
-                for a in front:
-                    for b in adj[a]:
-                        if h[b] == n:
-                            h[b] = h[a] + 1
-                            nxt.append(b)
-                front = nxt
-            self.hop.append(h)
 
     def _travel(self, cd, cb, ca):
         n = self.n
@@ -385,50 +360,6 @@ class _Model:
     def trow(self, key, t, zero=False):
         c = key[t]
         return self.row(t, c, key[self.FO + c - self.n] if c >= self.n else -1, zero)
-
-    def helper(self, key, p, t):
-        """The possible rescuers of package p if truck t dies, as a _Rescue (see rescue): the trucks u other than t
-        with room for p, a usable action cost, a move they can survive (sdrive > 0) and a finite travel cost from
-        where they stand in key to p's destination (ferries included); r0 if there is none. Whether u is alive is
-        not checked (see the proof, D.6). Only the survival credit of _eval uses this (a heuristic)."""
-        g = self.goal[p]
-        us = tuple(u for u in range(self.T)
-                   if u != t and self.sdrive[u] > 0.0 and self.cap[u] >= self.w[p] and self.cact[u] < INF
-                   and self.trow(key, u)[g] < INF)
-        return self.rescue(us)
-
-    def rlaw(self, u, nm):
-        """cdf[m], m = 0, 1, ..., of the chance that truck u, standing by a dead truck, does RESCUE, nm DRIVEs and
-        UNLOAD within m attempts: a RESCUE or UNLOAD succeeds w.p. s, a DRIVE succeeds w.p. (1 - d) s and kills
-        w.p. d (the engine's rules). The law of the attempts is built stage by stage like _Plan.law (every term is
-        >= 0, so the cdf never falls). Stored up to m = rlen - 1, or until it is within RES_REL (relative) of its
-        limit sdrive**nm; later values are the last one. Cached per (s, d, nm)."""
-        key = (self.sact[u], self.dprob[u])
-        sd = self.sdrive[u]
-        got = self._rlaws.get(key)
-        if got is None:
-            s = key[0]
-            f = [1.0] + [0.0] * (self.rlen - 1)
-            f = _stage(_stage(f, s, 1.0 - s), s, 1.0 - s)      # RESCUE and UNLOAD
-            got = self._rlaws[key] = [0, f, {0: _trim(f, 1.0)}]
-        tabs = got[2]
-        if nm not in tabs:
-            s, d = key
-            ok, stay = (1.0 - d) * s, (1.0 - d) * (1.0 - s)
-            while got[0] < nm:
-                got[1] = _stage(got[1], ok, stay)
-                got[0] += 1
-                tabs[got[0]] = _trim(got[1], sd ** got[0])
-        return tabs[nm]
-
-    def rescue(self, us):
-        """The _Rescue of the trucks us (a tuple; r0 for none). Cached per tuple, so equal tuples give the same
-        object."""
-        got = self._resc.get(us)
-        if got is None:
-            got = self.r0 if not us else _Rescue(self, us)
-            self._resc[us] = got
-        return got
 
     def inside(self, key, t):
         """The packages inside truck t in key."""
@@ -946,7 +877,7 @@ class _Model:
                     cur[t] = u
                     steps.append(_Step("DRIVE{%d,%d,%d}" % (tids[t], v, u), before, tuple(cur),
                                        self.mdrive[t], self.vdrive[t], self.sdrive[t], -1, False, None,
-                                       None, t, self.inside(before, t), self.kdrive[t]))
+                                       t, self.inside(before, t), self.kdrive[t]))
                     v = u
             elif kind == "L" or kind == "R":
                 if kind == "L":
@@ -958,7 +889,7 @@ class _Model:
                 before = tuple(cur)
                 cur[PO + p] = n + t
                 steps.append(_Step(act, before, tuple(cur), self.mact[t], self.vact[t], 1.0, -1, False, None,
-                                   None, t))
+                                   t, mv=p))
             elif kind == "U":
                 _, p, t = a
                 before = tuple(cur)
@@ -966,30 +897,30 @@ class _Model:
                 act = "UNLOAD{%d,%d}" % (pids[p], tids[t])
                 if here == self.goal[p]:
                     cur[PO + p] = -1
-                    hp = self.helper(before, p, t)
                     if all(cur[PO + q] < 0 for q in range(P)):
-                        steps.append(_Step(act, before, K0, self.mact[t], self.vact[t], 1.0, p, True, None, hp, t))
+                        steps.append(_Step(act, before, K0, self.mact[t], self.vact[t], 1.0, p, True, None, t,
+                                           mv=p))
                         cur = list(K0)
                         break
-                    steps.append(_Step(act, before, tuple(cur), self.mact[t], self.vact[t], 1.0, p, False, None, hp,
-                                       t))
+                    steps.append(_Step(act, before, tuple(cur), self.mact[t], self.vact[t], 1.0, p, False, None, t,
+                                       mv=p))
                 else:
                     cur[PO + p] = here
                     steps.append(_Step(act, before, tuple(cur), self.mact[t], self.vact[t], 1.0, -1, False, None,
-                                       None, t))
+                                       t, mv=p))
             elif kind == "B":
                 _, t, f = a
                 before = tuple(cur)
                 cur[t] = n + f
                 steps.append(_Step("BOARD{%d,%d}" % (tids[t], fids[f]), before, tuple(cur),
                                    self.mdrive[t], self.vdrive[t], self.sdrive[t], -1, False, None,
-                                   None, t, self.inside(before, t), self.kdrive[t]))
+                                   t, self.inside(before, t), self.kdrive[t]))
             elif kind == "E":
                 _, t, f = a
                 before = tuple(cur)
                 cur[t] = cur[FO + f]
                 steps.append(_Step("DISEMBARK{%d,%d}" % (tids[t], fids[f]), before, tuple(cur),
-                                   self.mact[t], self.vact[t], 1.0, -1, False, None, None, t))
+                                   self.mact[t], self.vact[t], 1.0, -1, False, None, t))
             elif kind == "S":
                 _, f, b = a
                 before = tuple(cur)
@@ -1000,62 +931,15 @@ class _Model:
         return steps
 
 
-def _trim(f, lim):
-    """The cdf of the law f, stored up to its first value within RES_REL (relative) of lim (its limit)."""
-    lim *= 1.0 - RES_REL
-    cdf = []
-    tot = 0.0
-    for v in f:
-        tot += v
-        cdf.append(tot)
-        if tot >= lim:
-            break
-    return cdf
-
-
-def _stage(f, p, x):
-    """The law of the attempts after one more stage, from the law f: the stage succeeds w.p. p per attempt and is
-    tried again w.p. x (p + x < 1 when it can kill): h[t] = p f[t-1] + x h[t-1]."""
-    h = [0.0] * len(f)
-    acc = 0.0
-    for t in range(1, len(f)):
-        acc = p * f[t - 1] + x * acc
-        h[t] = acc
-    return h
-
-
-class _Rescue:
-    """The possible rescuers us of a delivery (_Model.helper). table(nm)[m] is the largest chance that one of them
-    does RESCUE, nm DRIVEs and UNLOAD within m attempts (past its end: the last value). Compared by identity."""
-    __slots__ = ("mdl", "us", "tabs")
-
-    def __init__(self, mdl, us):
-        self.mdl, self.us, self.tabs = mdl, us, {}
-
-    def table(self, nm):
-        got = self.tabs.get(nm)
-        if got is None:
-            if not self.us:
-                got = [0.0]
-            else:
-                ts = [self.mdl.rlaw(u, nm) for u in self.us]
-                got = ts[0] if len(ts) == 1 else [max(t[m] if m < len(t) else t[-1] for t in ts)
-                                                  for m in range(max(map(len, ts)))]
-            self.tabs[nm] = got
-        return got
-
-
 class _Step:
-    """One engine action of a plan. helper, for a delivery, is _Model.helper (a _Rescue) of the delivering truck in
-    the key before it; tk is the acting truck (-1 for a SAIL); carry, for a step a truck can die in, the packages
-    in that truck; kill the chance that the step, tried until it resolves, kills its truck (positive exactly when
-    it is a DRIVE or BOARD of a truck with d > 0). helper, tk, carry and kill are used only by the survival credit
-    of _eval (a heuristic)."""
-    __slots__ = ("action", "before", "after", "mean", "var", "surv", "pkg", "goal", "sail", "helper", "tk", "carry",
-                 "kill")
+    """One engine action of a plan. tk is the acting truck (-1 for a SAIL); carry, for a step a truck can die in,
+    the packages in that truck; kill the chance that the step, tried until it resolves, kills its truck (positive
+    exactly when it is a DRIVE or BOARD of a truck with d > 0); mv the package that a LOAD, UNLOAD or RESCUE moves
+    (-1 for the other steps). tk, carry, kill and mv are used only by the recovery bookkeeping of _Plan.law."""
+    __slots__ = ("action", "before", "after", "mean", "var", "surv", "pkg", "goal", "sail", "tk", "carry", "kill",
+                 "mv")
 
-    def __init__(self, action, before, after, mean, var, surv, pkg, goal, sail, helper=None, tk=-1, carry=(),
-                 kill=0.0):
+    def __init__(self, action, before, after, mean, var, surv, pkg, goal, sail, tk=-1, carry=(), kill=0.0, mv=-1):
         self.action = action
         self.before = before
         self.after = after
@@ -1065,136 +949,125 @@ class _Step:
         self.pkg = pkg
         self.goal = goal
         self.sail = sail
-        self.helper = helper
         self.tk = tk
         self.carry = carry
         self.kill = kill
+        self.mv = mv
 
 
-class _Credit:
-    """Bookkeeping of the survival credit of _eval (a heuristic; proof, D.6) along a plan from its start a: lsu, the
-    log survival of each truck's steps since a; and since a or the last goal step: cq, per (truck, package), the
-    number of the truck's steps that can kill (its moves) with the package inside; kills, per truck, a death entry
-    (pk, truck, cq before the step of the packages inside, step index, location) for each such step, where pk is
-    the chance that the truck dies there (it survived its own steps since a) and the location is where it stands
-    (a truck that dies stays there); car, the trucks that carried each package; and ev, these entries and the
-    deliveries in order. Deaths of different trucks are independent (each is drawn on the truck's own actions)."""
-    __slots__ = ("mdl", "lsu", "cq", "kills", "car", "ev")
+class _Keep:
+    """Which deaths stop which rewards under the recovery policy of _Plan.law (proof, D.6), within one segment (from
+    the start or a goal step to the next goal step). ls[u] is the log of the chance that truck u survives its steps
+    that can kill in the segment so far; mov[q][u] is ls[u] at u's last LOAD, UNLOAD or RESCUE of package q in the
+    segment; gcut[u] the least ls[u] that a delivery of the segment so far needs; dreq lists (package, needs
+    {truck: ls}) for each delivery of the segment so far, in order; elig[u] is ls[u] just after u's last rescue
+    step (a death there starts a rescue, see _Plan.law) in the segment; lw0 is the log of the chance to reach the
+    segment."""
+    __slots__ = ("lw0", "ls", "mov", "gcut", "dreq", "elig")
 
-    def __init__(self, mdl, lsu=None):
-        self.mdl = mdl
-        self.lsu = {} if lsu is None else lsu
-        self.cq, self.kills, self.car, self.ev = {}, {}, {}, []
+    def __init__(self):
+        self.lw0 = 0.0
+        self.ls, self.mov, self.gcut, self.dreq, self.elig = {}, {}, {}, [], {}
 
-    def kill(self, st, k):
+    def lethal(self, st, rescue):
+        """Step st can kill its truck (st.surv > 0, since plans never use a move that always fails or kills)."""
         t = st.tk
-        lt = self.lsu.get(t, 0.0)
-        pk = math.exp(lt) * st.kill
-        self.lsu[t] = lt + (math.log(st.surv) if st.surv > 0 else -50.0)   # as in _Plan.ls
-        before = {}
-        for q in st.carry:
-            c = self.cq.get((t, q), 0)
-            before[q] = c
-            self.cq[t, q] = c + 1
-            self.car.setdefault(q, set()).add(t)
-        e = (pk, t, before, k, self.mdl.pos(st.before, t))   # the truck stays where it is if it dies
-        self.kills.setdefault(t, []).append(e)
-        self.ev.append(e)
+        lt = self.ls.get(t, 0.0) + math.log(st.surv)
+        self.ls[t] = lt
+        if rescue:
+            self.elig[t] = lt
 
-    def _record(self, stop, pairs):
-        """(blk, entries): blk is the survival of the trucks without a death that can stop the reward (stop: their
-        mass of such deaths), and entries hold, for each other truck u, (sv_u, free_u, pairs_u): its survival, the
-        chance that it dies at a step that cannot stop the reward, and (mass, items) pairs (see _credit)."""
-        ents = []
-        lb = 0.0
-        for u, lu in self.lsu.items():
-            if u in stop:
-                tot = -math.expm1(lu) if lu < 0.0 else 0.0
-                ents.append((math.exp(lu), max(0.0, tot - stop[u]), tuple(pairs[u])))
-            else:
-                lb += lu
-        return math.exp(lb), tuple(ents)
+    def moved(self, st):
+        self.mov.setdefault(st.mv, {})[st.tk] = self.ls.get(st.tk, 0.0)
 
-    def delivery(self, st, j):
-        """The credit record of the delivery st (plan step j) of package q by truck t. A death of t since a or the
-        last goal step, or of a truck with q inside, can stop it; it gets the chance that a rescuer (st.helper) does
-        RESCUE, nm DRIVEs and UNLOAD in time, where nm is the least of the dead truck's moves with q inside from the
-        death up to here and the road distance (hop, n if there is no road route) from where it died to q's
-        destination (1 if q was not inside), and the attempts allowed are the plan steps from the death to here plus
-        the spare steps."""
-        t, q = st.tk, st.pkg
-        h = st.helper
-        hg = self.mdl.hop
-        g = self.mdl.goal[q]
-        stop, pairs = {}, {}
-        for u in {t} | self.car.get(q, set()):
-            for pk, _, before, k, x in self.kills.get(u, ()):
-                if q in before:
-                    nm = min(self.cq[u, q] - before[q], hg[x][g])
-                elif u == t:
-                    nm = 1
+    def delivery(self, st):
+        """The log weight of delivery st (package st.pkg by st.tk): it needs st.tk alive, and every earlier mover of
+        the package in the segment alive at its last move of it. Its needs are added to those of the goal."""
+        t = st.tk
+        req = {t: self.ls.get(t, 0.0)}
+        for u, v in self.mov.get(st.pkg, {}).items():
+            if u != t:
+                req[u] = v
+        self.dreq.append((st.pkg, req))
+        g = self.gcut
+        for u, v in req.items():
+            if v < g.get(u, 0.0):
+                g[u] = v
+        return self.lw0 + sum(req.values())
+
+    def goal(self):
+        """The log weight of the goal reward at the delivery just recorded; the next segment starts."""
+        lw = self.lw0 + sum(self.gcut.values())
+        self.lw0 = lw
+        self.ls, self.mov, self.gcut, self.dreq, self.elig = {}, {}, {}, [], {}
+        return lw
+
+
+def _least(need, more, u):
+    """need[z] = min(need[z], more[z]) for every truck z != u of more (a requirement that z survives its steps that
+    can kill up to some point: the least log survival is the strongest)."""
+    for z, val in more.items():
+        if z != u and val < need.get(z, 0.0):
+            need[z] = val
+
+
+def _ends(cand):
+    """The number of actions of a rescue (v, d0, nin, todo) of _Plan.rescuers up to each of its UNLOADs."""
+    _, d0, nin, todo = cand
+    i = d0 + nin
+    out = []
+    for _, _, dl, dq in todo:
+        if dl >= 0:
+            i += dl + 1
+        i += dq + 1
+        out.append(i)
+    return out
+
+
+def _wt(lw):
+    """The weight exp(lw) as (mantissa, exponent), also when it is below the range of doubles."""
+    if lw > -700.0:
+        return math.frexp(math.exp(lw))
+    e = math.floor(lw / LN2) + 1        # lw - e ln 2 lies in [-ln 2, 0), so the mantissa in [0.5, 1)
+    return math.exp(lw - e * LN2), e
+
+
+def _combine(items, nr):
+    """The rescue credit of a row from its items (log factor, cdf, shift): C[r] = sum of exp(factor - e ln 2) times
+    cdf[r + shift] (0 below index 0, capped at LAW_ONE, LAW_ONE past the end), for r = 0..nr - 1, stored until every
+    item is past its end (later values are the last one), and e, so that the credit is 2**(e - LAW_SHIFT) C[r].
+    None if there is no item. Every C[r] is a sum, in the same order, of non-decreasing terms, so C never falls."""
+    if not items or nr <= 0:
+        return None
+    lmax = max(it[0] for it in items)
+    e = math.floor(lmax / LN2)
+    its = [(math.exp(l - e * LN2), c, sh) for l, c, sh in items]
+    out = array("d")
+    for r in range(nr):
+        v = 0.0
+        done = True
+        for k, c, sh in its:
+            i = r + sh
+            if i < 0:
+                done = False
+            elif i < len(c):
+                x = c[i]
+                if x < LAW_ONE:
+                    done = False
+                    v += k * x
                 else:
-                    continue
-                stop[u] = stop.get(u, 0.0) + pk
-                pairs.setdefault(u, []).append((pk, ((j - k, h.table(nm)),)))
-        got = self._record(stop, pairs)
-        self.ev.append((None, t, q, h, dict(self.cq), j))
-        return got
-
-    def goal(self, r0):
-        """The credit record of the goal reward at the delivery just recorded: a death at a step k can stop the
-        later deliveries by its truck and of the packages inside it (D_k); it gets the least of their rescue
-        chances (as in delivery; 0 if one has no rescuer; if none can be stopped, it cannot stop the goal)."""
-        byt, byp = {}, {}
-        stop, pairs = {}, {}
-        hg, goal = self.mdl.hop, self.mdl.goal
-        for ev in reversed(self.ev):
-            if ev[0] is None:
-                _, t, q, h, cq, j = ev
-                byt.setdefault(t, []).append((q, h, cq, j))
-                byp[q] = (q, h, cq, j)
-                continue
-            pk, t, before, k, x = ev
-            later = list(byt.get(t, ()))
-            for q in before:
-                if q in byp:
-                    later.append(byp[q])
-            if not later:
-                continue
-            stop[t] = stop.get(t, 0.0) + pk
-            ps = pairs.setdefault(t, [])
-            if all(dl[1] is not r0 for dl in later):
-                items = {}
-                for q, h, cq, j in later:
-                    nm = min(cq.get((t, q), 0) - before[q], hg[x][goal[q]]) if q in before else 1
-                    items[j - k, nm, h] = None
-                ps.append((pk, tuple((o, h.table(nm)) for o, nm, h in items)))
-        return self._record(stop, pairs)
-
-
-def _credit(cr, r):
-    """The survival weight of a credit record (blk, entries) with r spare plan steps (a heuristic; proof, D.6):
-    sv + PSI (A - sv), where sv = blk times the survivals of the entries is the chance that no truck dies, and
-    A is the product, over the entries (sv_u, free, pairs), of sv_u + free + the sum of mass * the least of
-    table[o + r] over the items (o, table) of a pair: the chance that every truck either lives, dies where it
-    cannot stop the reward, or dies where it can and is rescued in time. table[i] is the chance that a rescuer
-    does RESCUE, nm DRIVEs and UNLOAD within i attempts (past its end: its last value) and o is the number of plan
-    steps from the death to the delivery. Non-decreasing in r, and in exact arithmetic between sv and 1."""
-    blk, ents = cr
-    sv = blk
-    a = 1.0
-    for su, free, pairs in ents:
-        c = free
-        for mass, items in pairs:
-            c += mass * min(t[o + r] if o + r < len(t) else t[-1] for o, t in items)
-        sv *= su
-        a *= su + c
-    return sv + PSI * (a - sv)
+                    v += k * LAW_ONE
+            else:
+                v += k * LAW_ONE
+        out.append(v)
+        if done:
+            break
+    return out, e
 
 
 class _Plan:
     """A list of steps with prefix sums of their expected durations and of their log survival, and, per start
-    position, the exact law of the failures up to each delivery (see law)."""
+    position, the exact law of the failures up to each delivery and the weights of the recovery policy (see law)."""
 
     def __init__(self, steps, mdl):
         self.steps = steps
@@ -1213,6 +1086,7 @@ class _Plan:
         self.full = bool(dels) and dels[-1][2]
         self.laws = {}      # start a -> (L, rows, fin, words), see law
         self.kept = False   # the constructor's candidates keep their laws (the others are in an LRU cache)
+        self._end = None    # the last step of each step's segment (see rescue_at)
 
     def mean(self, a, b):
         """Expected attempts of steps a..b-1. A difference of prefix sums loses the small terms when a step before
@@ -1222,43 +1096,256 @@ class _Plan:
             mu = math.fsum(self.steps[k].mean for k in range(a, b))
         return mu
 
-    def credit0(self, q):
-        """The credit record (see law) of the first delivery of package q from step 0, and its step; None and -1 if
-        there is none."""
-        cr = _Credit(self.mdl)
+    def weight0(self, q):
+        """The log weight (see law) of the first delivery of package q from step 0 without rescues, and its step;
+        the log survival of the whole plan and -1 if there is none."""
+        kp = _Keep()
         for k, st in enumerate(self.steps):
             if st.kill > 0.0:
-                cr.kill(st, k)
+                kp.lethal(st, False)
+            if st.mv >= 0:
+                kp.moved(st)
             if st.pkg >= 0:
-                got = cr.delivery(st, k)
+                lw = kp.delivery(st)
                 if st.pkg == q:
-                    return got, k
+                    return lw, k
                 if st.goal:
-                    cr = _Credit(self.mdl, cr.lsu)
-        return None, -1
+                    kp.goal()
+        return self.ls[-1], -1
+
+    def rescue_at(self, k, last):
+        """(u, Q, g, s) if a death at step k can start a rescue in the plan cut after step last, else None. Step k
+        can kill truck u. A later delivery of its segment (up to the next goal step, or the cut) is *stopped* by u's
+        death if it is by u or of a package that u moves after k. s is the last step after k with a delivery that is
+        not stopped (k if there is none): the policy follows the plan up to s and then rescues. Q lists, in the
+        plan's order, the stopped deliveries that another truck can take over, (package, step of its delivery,
+        place): the packages inside u at k (place -1: they stay in the dead truck) and the packages that lie at a
+        location in the key before step k that no truck other than u moves in k+1..s (place = that
+        location: they are still there when the rescue starts). Q must not be empty. g is the segment's goal step
+        if it is at most last and Q holds every stopped delivery of the segment, else -1. Cost O(N) for N steps."""
+        steps = self.steps
+        end = self._end
+        if end is None:
+            end = [0] * len(steps)
+            e = len(steps) - 1
+            for i in range(len(steps) - 1, -1, -1):
+                if steps[i].goal:
+                    e = i
+                end[i] = e
+            self._end = end
+        st = steps[k]
+        u = st.tk
+        e = min(end[k], last)
+        moved = set()
+        for i in range(k + 1, e + 1):
+            x = steps[i]
+            if x.tk == u and x.mv >= 0:
+                moved.add(x.mv)
+        stop = []
+        s = k
+        for i in range(k + 1, e + 1):
+            x = steps[i]
+            q = x.pkg
+            if q >= 0:
+                if x.tk == u or q in moved:
+                    stop.append((q, i))
+                else:
+                    s = i
+        if not stop:
+            return None
+        others = {steps[i].mv for i in range(k + 1, s + 1) if steps[i].tk != u}
+        key = st.before
+        n, PO = self.mdl.n, self.mdl.PO
+        Q = []
+        lost = False
+        for q, i in stop:
+            c = key[PO + q]
+            if q in st.carry:
+                Q.append((q, i, -1))
+            elif 0 <= c < n and q not in others:
+                Q.append((q, i, c))
+            else:
+                lost = True
+        if not Q:
+            return None
+        return u, tuple(Q), (e if steps[e].goal and not lost else -1), s
+
+    def rescuers(self, k, rsc):
+        """The possible rescuers of a death at step k (rsc from rescue_at): (v, d0, nin, todo) for each truck v other
+        than u that is alive and on land in the key before step k, has a usable action cost, and has no step in
+        k+1..s (so it is where it was at k when the rescue starts). The rescue: v drives d0 roads to u and RESCUEs
+        the nin packages of todo that are inside u (d0 = 0 if there is none), then takes the packages of todo in
+        the plan's order: for one that lies at a location, it drives there (dl roads) and LOADs it; then it drives
+        dq roads to its destination and UNLOADs it. todo, not empty, is the longest prefix of Q, (package, step, dl
+        or -1 if inside u, dq), for which this fits in v's room at every moment and every leg has a road route (a
+        truck that cannot drive must find everything where it stands). Cost O(T P + T N + T |Q|^2)."""
+        mdl = self.mdl
+        u, Q, _, s = rsc
+        key = self.steps[k].before
+        n, T, P, PO = mdl.n, mdl.T, mdl.P, mdl.PO
+        AO = T + mdl.F + P
+        busy = {self.steps[i].tk for i in range(k + 1, s + 1)}
+        loc = mdl.pos(key, u)
+        rd, goal, w = mdl.rd, mdl.goal, mdl.w
+        out = []
+        for v in range(T):
+            if v == u or v in busy or not key[AO + v] or key[v] >= n or mdl.cact[v] == INF:
+                continue
+            drive = mdl.mdrive[v] < INF
+            room = mdl.cap[v] - sum(w[p] for p in range(P) if key[PO + p] == n + v)
+            best = None
+            for mq in range(1, len(Q) + 1):     # the prefix Q[:mq]; if it does not fit, no longer one does
+                pre = Q[:mq]
+                held = sum(w[q] for q, _, c in pre if c < 0)
+                nin = sum(1 for q, _, c in pre if c < 0)
+                d0 = rd[key[v]][loc] if nin else 0
+                ok = held <= room and d0 < INF and (d0 == 0 or drive)
+                todo, here = [], (loc if nin else key[v])
+                for q, j, c in pre:
+                    if not ok:
+                        break
+                    dl = -1
+                    if c >= 0:
+                        dl = rd[here][c]
+                        held += w[q]
+                        here = c
+                        ok = held <= room and dl < INF and (dl == 0 or drive)
+                    dq = rd[here][goal[q]]
+                    ok = ok and dq < INF and (dq == 0 or drive)
+                    held -= w[q]
+                    here = goal[q]
+                    todo.append((q, j, dl, dq))
+                if not ok:
+                    break
+                best = (v, d0, nin, tuple(todo))
+            if best is not None:
+                out.append(best)
+        return out
+
+    def _rescue(self, a, L, f, m, kp, pend, items):
+        """Values the rescue pend = (k, rsc, cands, snapshot) once the plan has reached step s of rsc, where f is the
+        law of the failures of steps a..s (its first m values): for each possible rescuer, the law of the attempts of
+        steps a..s and then of the rescue's actions, and the chance that it delivers each package of its todo (and
+        completes the goal) in time. The rescuer whose rescue has the largest expected reward with L steps left is
+        the policy's choice; its items (log factor, cdf, shift) go to items[j] (delivery rows) and items['g', j]
+        (the goal row)."""
+        mdl = self.mdl
+        k, rsc, cands, (lbase, need0, lsv0, mov0, gcut0, nd0) = pend
+        u, Q, ge, s = rsc
+        best = None
+        for v, d0, nin, todo in cands:
+            drive = mdl.mdrive[v] < INF
+            pd, pa = (1.0 / mdl.mdrive[v] if drive else 0.0), 1.0 / mdl.mact[v]
+            lsd = math.log(mdl.sdrive[v]) if drive else 0.0
+            stages = [pd] * d0 + [pa] * nin
+            ends = []
+            nds = []                # the drives of the rescue up to each UNLOAD
+            nd = d0
+            for _, _, dl, dq in todo:
+                if dl >= 0:
+                    stages += [pd] * dl + [pa]
+                    nd += dl
+                stages += [pd] * dq + [pa]
+                nd += dq
+                ends.append(len(stages))
+                nds.append(nd)
+            nu = sum(1 for e in ends if e < m)  # the deliveries it can finish: action i needs i < m
+            if nu == 0:
+                continue
+            ends, nds = ends[:nu], nds[:nu]
+            need = dict(need0)
+            _least(need, {v: lsv0[v]}, u)
+            g = f
+            out = []
+            ei = 0
+            for i, p in enumerate(stages, 1):
+                ln = m - i
+                if ln <= 0:
+                    break
+                x = 1.0 - p
+                if x > 0.0:
+                    h = [0.0] * ln
+                    acc = 0.0
+                    for t in range(ln):
+                        acc = p * g[t] + x * acc
+                        h[t] = acc
+                    g = h
+                if i == ends[ei]:
+                    q, j = todo[ei][:2]
+                    nd = nds[ei]
+                    cdf = []
+                    tot = 0.0
+                    for t in range(ln):
+                        tot += g[t]
+                        cdf.append(tot)
+                        if tot >= LAW_ONE:
+                            break
+                    out.append((q, j, i, nd * lsd, cdf))
+                    ei += 1
+                    if ei == len(ends):
+                        break
+            its, score = [], 0.0
+            for q, j, i, lsv, cdf in out:
+                nq = dict(need)
+                _least(nq, mov0.get(q, {}), u)
+                lf = sum(nq.values()) + lsv
+                its.append((j, lbase + lf, cdf, (j - s) - i))
+                if j - a + 1 <= L:
+                    score += mdl.rmean[q] * math.exp(lf) * min(1.0, cdf[-1] / LAW_ONE)
+            if ge >= 0 and out and len(out) == len(Q):
+                ng = dict(need)
+                _least(ng, gcut0, u)
+                for q, _, _ in Q:
+                    _least(ng, mov0.get(q, {}), u)
+                inq = {q for q, _, _ in Q}
+                for q, req in kp.dreq[nd0:]:    # the deliveries after k that are not stopped
+                    if q not in inq:
+                        _least(ng, req, u)
+                q, j, i, lsv, cdf = out[-1]
+                lf = sum(ng.values()) + lsv
+                its.append((("g", ge), lbase + lf, cdf, (ge - s) - i))
+                if ge - a + 1 <= L:
+                    score += mdl.G * math.exp(lf) * min(1.0, cdf[-1] / LAW_ONE)
+            if its and (best is None or score > best[0]):
+                best = (score, its)
+        if best is not None:
+            for j, lf, cdf, sh in best[1]:
+                items.setdefault(j, []).append((lf, cdf, sh))
 
     def law(self, a, L):
-        """From step a with L steps left: rows (j, reward, goal, mu, sv, lsv, cd, cg, cdf) for the deliveries
+        """From step a with L steps left: rows (j, reward, goal, mu, wd, cdf, cd, wg, cg) for the deliveries
         j >= a with j - a + 1 <= L, and fin = cdf of the last step (None if it is more than L steps away).
         mu is the expected number of attempts of steps a..j (summed between deliveries, so each step is re-summed at
-        most once), sv the chance that no truck dies in them and lsv its logarithm. cd and cg (None if j is not a
-        goal step) are the credit records (blk, entries) of the delivery and of the goal reward (see _Credit and
-        _credit): per truck, its deaths in a..j that can stop the reward get the chance of a rescue in time, the
-        others count as kept. With N = min(n - a, L) steps and K <= N steps that can kill since the last goal step,
-        the bookkeeping costs O(P) per step that can kill, O(T P + T + K) per delivery and O(K (N + P)) per goal
-        step, besides the rescue tables it builds (shared with the model, proof D.7).
-        cdf[r] is 2**LAW_SHIFT times the exact chance that they have at most r failures in all, for
+        most once). cdf[r] is 2**LAW_SHIFT times the exact chance that steps a..j have at most r failures in all, for
         r = 0..L - (j - a + 1) (stored up to the first value >= LAW_ONE; later values are LAW_ONE). The factor
         2**LAW_SHIFT is exact and keeps chances down to 2**-2022 normal doubles. Each step's failures before it
         resolves are geometric, P(F_k = t) = p x**t with p = 1/mean, x = 1 - p, so the law of the sum after one
         more step is g[t] = p f[t] + x g[t-1], exact up to any truncation (every term is >= 0).
-        Computed once per (a, L or more) and cached in self.laws. Cost O(log D + N (L + N + T P)) besides those
-        tables, for D deliveries, n steps, P packages and T trucks. words is the memory it holds, counted in 8-byte
-        words: two per stored number, WORDS_ROW per row (the tuple, its numbers and the array header), CRED_WORDS
-        per credit record, ENTRY_WORDS per entry, PAIR_WORDS per pair and ITEM_WORDS per item (the tables are
-        shared with the model), and 2 WORDS_ROW for the law itself and its entries in self.laws and in the LRU
-        cache of the controller. On 64-bit CPython 3.13 each of these covers the sizes of its objects, rounded up
-        to 16-byte blocks (proof, B.6)."""
+        The weights value the deliveries under a recovery policy (proof, D.6): follow the plan; after a death, skip
+        the steps of dead trucks and the steps of packages that are no longer where the plan expects them; and at a
+        rescue step (see rescue_at), if its truck dies there, follow the plan up to its last delivery that the death
+        does not stop, then let one other truck take over the stopped deliveries of Q by roads, then stop. A
+        segment whose goal is missed ends the policy too. The policy depends on L (the cut after the step L steps
+        away, and the choice of the rescuer); the law is the policy's for this L. wd (wg, None if j is not
+        a goal step) is the chance, as (mantissa, exponent), that no death stops the delivery (the goal reward):
+        the deaths of the delivering truck since the segment's start and of every truck that moved the package
+        before its move, and those that stop an earlier goal. cd (cg) is the rescue credit (C, e) of _combine, or
+        None: the chance that a rescue delivers the package (completes the goal) with at most r failures in all is
+        2**(e - LAW_SHIFT) C[r]. In exact arithmetic, the reward times (wd cdf[r] + that chance) is at most the
+        policy's expected reward from this delivery with L = j - a + 1 + r steps left (proof, D.6).
+        The work on rescues is limited: the steps that can kill are examined in order while the work counted so far
+        (used) is below RES_WORK + W, where W = N L - N (N - 1) / 2 is the work of the recursion itself (the values
+        it updates); examining step k counts the steps rescue_at scans and, if Q is not empty, T (P + |Q|^2) for
+        rescuers; k is a rescue step only if the work of its rescue (the snapshot, and in _rescue the actions and
+        needs of every possible rescuer, the recursion and cdfs of those that can finish a delivery, and their
+        credits in _combine) still fits. Which steps are rescue steps is part of the policy, so it depends only on
+        the plan, a and L. Computed once per (a, L or more) and cached in self.laws. Cost O(log D + N (L + T) +
+        RES_WORK + T P^2) for D deliveries, N = min(n - a, L) steps, P packages and T trucks.
+        words is the memory it holds, counted in 8-byte words: two per stored number, WORDS_ROW per row (the tuple,
+        its weights, its numbers and the array header), CRED_WORDS per rescue credit (its tuple, its exponent and
+        the array header), and 2 WORDS_ROW for the law itself and its entries in self.laws and in the LRU cache of
+        the controller. On 64-bit CPython 3.13 each of these covers the sizes of its objects, rounded up to 16-byte
+        blocks (proof, B.6)."""
         got = self.laws.get(a)
         if got is not None and got[0] >= L:
             return got
@@ -1270,16 +1357,19 @@ class _Plan:
         fin = None
         mu = 0.0
         prev = a
-        ls0 = self.ls[a]
         dels = self.dels
         di = bisect_left(self.dpos, a)      # the first delivery at or after a
         words = 2 * WORDS_ROW
-        cr = _Credit(self.mdl)      # the survival credit's bookkeeping since a (or the last goal step)
-        for k in range(a, min(n, a + L)):
+        last = min(n, a + L) - 1    # no step after it can be done with L steps left
+        nst = last - a + 1
+        budget = RES_WORK + nst * L - nst * (nst - 1) // 2     # RES_WORK + the work of the recursion below
+        used = 0                # the work of the rescues taken so far (see _rescue)
+        kp = _Keep()
+        later = {}              # step s -> the rescues to value when the plan has reached s
+        items = {}              # row step j (or ("g", j) for its goal reward) -> rescue items (see _rescue)
+        for k in range(a, last + 1):
             m = L - (k - a)         # failures 0..m-1 still fit after this step
             st = steps[k]
-            if st.kill > 0.0:       # a DRIVE or BOARD of a truck with d > 0
-                cr.kill(st, k)
             p = 1.0 / st.mean
             x = 1.0 - p
             if x > 0.0:
@@ -1289,6 +1379,39 @@ class _Plan:
                     acc = p * f[t] + x * acc
                     g[t] = acc
                 f = g
+            if st.kill > 0.0:       # a DRIVE or BOARD of a truck with d > 0
+                pend = None
+                rsc = None
+                if used < budget:       # the work of the law on rescues is limited (see the docstring)
+                    rsc = self.rescue_at(k, last)
+                    used += min(self._end[k], last) - k + 1
+                if rsc is not None:
+                    cands = self.rescuers(k, rsc)
+                    T, nq, s = self.mdl.T, len(rsc[1]), rsc[3]
+                    used += T * (self.mdl.P + nq * nq)
+                    work = T * (nq + 2)     # the snapshot below
+                    ms = L - (s - a)        # _rescue runs at step s with m = ms: action i of a rescue needs i < ms
+                    for c in cands:
+                        en = _ends(c)
+                        work += en[-1] + 1 + T * (nq + 3 + s - k)     # its actions and needs in _rescue
+                        en = [e for e in en if e < ms]
+                        if en:              # the steps of the recursion in _rescue, the cdfs, and _combine
+                            work += en[-1] * ms - en[-1] * (en[-1] + 1) // 2 + (len(en) + 1) * ms
+                    if cands and used + work <= budget:     # else k is not a rescue step
+                        used += work
+                        u = st.tk
+                        need0 = {z: v for z, v in kp.elig.items() if z != u}
+                        pend = (k, rsc, cands, (kp.lw0 + math.log(st.kill) + kp.ls.get(u, 0.0), need0,
+                                                {c[0]: kp.ls.get(c[0], 0.0) for c in cands},
+                                                {q: dict(kp.mov.get(q, {})) for q, _, _ in rsc[1]}, dict(kp.gcut),
+                                                len(kp.dreq)))
+                        later.setdefault(rsc[3], []).append(pend)
+                kp.lethal(st, pend is not None)
+            if st.mv >= 0:
+                kp.moved(st)
+            lwd = kp.delivery(st) if st.pkg >= 0 else None
+            for pend in later.pop(k, ()):
+                self._rescue(a, L, f, m, kp, pend, items)
             if st.pkg >= 0 or k == n - 1:
                 cdf = array("d")
                 tot = 0.0
@@ -1300,20 +1423,23 @@ class _Plan:
                 if st.pkg >= 0:
                     mu += self.mean(prev, k + 1)
                     prev = k + 1
-                    lsv = self.ls[k + 1] - ls0
-                    cd = cr.delivery(st, k)
-                    cg = cr.goal(self.mdl.r0) if st.goal else None
-                    rows.append((k, dels[di][1], st.goal, mu, math.exp(lsv), lsv, cd, cg, cdf))
-                    for rec in (cd, cg) if st.goal else (cd,):
-                        words += CRED_WORDS + sum(ENTRY_WORDS + sum(PAIR_WORDS + ITEM_WORDS * len(pr[1])
-                                                                    for pr in e[2]) for e in rec[1])
-                    if st.goal:
-                        cr = _Credit(self.mdl, cr.lsu)  # the world is back at the start: only later deaths can stop
-
+                    wg = _wt(kp.goal()) if st.goal else None
+                    rows.append((k, dels[di][1], st.goal, mu, _wt(lwd), cdf, None, wg, None))
                     di += 1
                 if k == n - 1:
                     fin = cdf
                 words += 2 * len(cdf) + WORDS_ROW
+        # the rescue credits, now that every rescue is valued
+        for ix, row in enumerate(rows):
+            j = row[0]
+            nr = L - (j - a)
+            cd = _combine(items.get(j), nr)
+            cg = _combine(items.get(("g", j)), nr) if row[2] else None
+            if cd is not None or cg is not None:
+                rows[ix] = row[:6] + (cd,) + row[7:8] + (cg,)
+                for c in (cd, cg):
+                    if c is not None:
+                        words += CRED_WORDS + 2 * len(c[0])
         got = (L, rows, fin, words)
         self.laws[a] = got
         return got
@@ -1325,18 +1451,10 @@ def _cdf(cdf, r):
     return min(LAW_ONE, cdf[r]) if r < len(cdf) else LAW_ONE
 
 
-def _weight(sv, lsv, w2=None):
-    """frexp of the survival weight of _eval: with a credited weight w2 (see _credit), min(1, max(sv, w2)) if that is
-    at least 1e-300; else sv = exp(lsv), also when that is below the range of doubles. (exp(-700) < 1e-300, so the
-    weight with the credit is never below the one without.)"""
-    if w2 is not None:
-        w = min(1.0, max(sv, w2))
-        if w >= 1e-300:
-            return math.frexp(w)
-    if lsv > -700.0:
-        return math.frexp(sv)
-    e = math.floor(lsv / LN2) + 1       # lsv - e ln 2 lies in [-ln 2, 0), so the mantissa in [0.5, 1)
-    return math.exp(lsv - e * LN2), e
+def _cred(c, r):
+    """C[r] of a rescue credit (C, e) of _combine (values past the stored part are the last one)."""
+    C = c[0]
+    return C[r] if r < len(C) else C[-1]
 
 
 def _term(r, pf, w):
@@ -1511,14 +1629,11 @@ class Controller:
         return r / max(t, 1e-9)
 
     def _gscore(self, q, pl):
-        """Greedy score of package q with its plan pl: expected reward per step, with the survival weight of _eval
-        for q's delivery (the steps left are not known here: the credit assumes H minus the plan's steps up to it),
-        formed by _term so that a survival below 2**-1022 does not make it 0."""
-        ls = pl.ls[-1]
-        cr, j = pl.credit0(q)
-        sp = self.H - (j + 1)
-        w2 = _credit(cr, sp) if j >= 0 and sp >= RESCUE_STEPS else None
-        return _term(self.m.rmean[q], LAW_ONE, _weight(math.exp(ls), ls, w2)) / max(pl.m[-1], 1e-9)
+        """Greedy score of package q with its plan pl: expected reward per step, with the weight wd of _eval for
+        q's delivery but without rescues (the steps left are not known here, and a rescue's chance depends on
+        them), formed by _term so that a weight below 2**-1022 does not make it 0."""
+        lw, _ = pl.weight0(q)
+        return _term(self.m.rmean[q], LAW_ONE, _wt(lw)) / max(pl.m[-1], 1e-9)
 
     def _compute_V0(self):
         V0 = self.V0
@@ -1582,23 +1697,26 @@ class Controller:
         eps = 1e-9 * self.m.unit    # the tie tolerance, 1e-9 of the problem's reward unit
         # a delivery more than L steps away has chance 0, and so has every later one: they cannot beat the
         # options before them, so the law lists only the deliveries within L steps
-        for j, r, isgoal, mu, sv, lsv, cd, cg, cdf in self._law(pl, i, L)[1]:
+        for j, r, isgoal, mu, wd, cdf, cd, wg, cg in self._law(pl, i, L)[1]:
             c = j - i + 1
             if c > L:
                 break
             k += 1
-            pf = _cdf(cdf, L - c)      # 2**LAW_SHIFT times the exact chance that steps i..j resolve in L attempts
-            # weight of the reward: the chance sv that no truck dies, and, heuristically, PSI of the chance that
-            # some truck dies but the reward is still delivered: per truck, a death that cannot stop the reward
-            # counts fully, one that can counts with the chance that a rescuer does RESCUE, the moves and UNLOAD
-            # in time (see _credit and _Credit.delivery). The credit needs at least RESCUE_STEPS spare plan steps
-            # (a RESCUE, and the move that killed the truck done again). The goal reward uses the deliveries each
-            # death can stop (cg)
-            sp = L - c
-            spare = sp >= RESCUE_STEPS
-            acc += _term(r, pf, _weight(sv, lsv, _credit(cd, sp) if spare else None))
+            sp = L - c                 # spare steps
+            pf = _cdf(cdf, sp)         # 2**LAW_SHIFT times the exact chance that steps i..j resolve in L attempts
+            # the reward counts with the chance that the recovery policy of _Plan.law delivers it in time, or a
+            # lower bound of it: no death stops it (wd) and the plan's steps resolve in time, or a rescue delivers it
+            # in time (cd); the same for the goal reward (wg, cg). In exact arithmetic acc is at most the policy's
+            # expected reward from these deliveries (proof, D.6); each term is kept <= its reward also in floats
+            t = _term(r, pf, wd)
+            if cd is not None:
+                t = min(r, t + _term(r, _cred(cd, sp), (0.5, cd[1] + 1)))
+            acc += t
             if isgoal:
-                acc += _term(G, pf, _weight(sv, lsv, _credit(cg, sp) if spare else None))
+                t = _term(G, pf, wg)
+                if cg is not None:
+                    t = min(G, t + _term(G, _cred(cg, sp), (0.5, cg[1] + 1)))
+                acc += t
                 val = acc + self._V(L - mu)
             else:
                 val = acc + self._V(L - mu - RESET_STEPS)

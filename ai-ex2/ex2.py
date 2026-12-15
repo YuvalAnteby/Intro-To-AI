@@ -1,5 +1,5 @@
 # Use of AI
-# OpenAI Codex revised the recovery timing, probability arithmetic and value estimates after review.
+# OpenAI Codex revised rescue timing, probability arithmetic and RESET scoring after review.
 # Claude Opus 5.5 (Claude Code) wrote the original controller.
 #   - Implemented the expected-cost planner (weighted A* over trucks, ferries and
 #     packages), the plan follower that retries failed actions and replans after a truck dies or a
@@ -57,8 +57,8 @@ SWITCH_GAIN = 0.03  # after a failed attempt, switch only to a plan worth this m
 PMIN = 1e-12        # success probabilities below this are planned as 0 (their moments would overflow)
 LAW_CACHE = 256     # laws of plans (see _Plan.law) kept besides those of the constructor's candidates
 LAW_WORDS = 2000000  # and at most this many 8-byte words of them (see _Plan.law), besides the newest
-WORDS_ROW = 72      # words counted for one row of a law besides its arrays (an over-estimate, see _Plan.law)
-CRED_WORDS = 56     # start turn, tuple and two array headers for a time distribution (see _Plan.law)
+WORDS_ROW, CUTOFF_WORDS = 72, 24   # one law row and its optional RESET cutoff tuple, excluding array entries
+CRED_WORDS, BONUS_WORDS = 56, 20   # distribution with two array headers, plus a possible bonus array header
 RES_WORK = 500000   # work a law may spend on rescues besides that of its own recursion (see _Plan.law)
 VAL_MAX = 2.0 ** 1000  # rewards are scaled (by a power of 2) so that 2 (H + 1) (sum of means + G) stays below this
 TINY = 2.0 ** -1022   # the smallest normal double: no positive mean reward is scaled below it
@@ -1111,13 +1111,12 @@ class _Plan:
                     kp.goal()
         return self.ls[-1], -1
 
-    def rescue_at(self, k, last, limit):
+    def rescue_at(self, k, deadline, limit):
         """Return the rescue description and number of plan steps examined, including k.
 
-        While walking through last, postpone rescue until the last unaffected delivery s.
-        Past last the nominal plan cannot advance, but the rescuer can still take over a
-        later delivery. Look ahead through stopped deliveries only, within the work budget.
-        A goal is eligible only if it was included and every stopped package is recoverable.
+        Postpone rescue until the last unaffected delivery s reachable by the nominal plan.
+        The deadline is a + L - 1, even if the plan ends earlier. Look ahead past it through
+        stopped deliveries only, within the work budget. A goal requires the entire list.
         """
         steps = self.steps
         st = steps[k]
@@ -1135,7 +1134,7 @@ class _Plan:
             if q >= 0:
                 if x.tk == u or q in moved:
                     stop.append((q, i))
-                elif i > last:
+                elif i > deadline:
                     break
                 else:
                     s = i
@@ -1143,13 +1142,18 @@ class _Plan:
                 goal = i
                 break
         scanned = e - k + 1
-        if not stop:
+        # Allow one pickup and one UNLOAD per package after s, even before counting drives.
+        slots = (deadline - s) // 2
+        if not stop or not slots:
             return None, scanned
         others = {steps[i].mv for i in range(k + 1, s + 1) if steps[i].tk != u}
         key = st.before
         n, PO = self.mdl.n, self.mdl.PO
         Q = []
         for q, i in stop:
+            if len(Q) == slots:
+                goal = -1
+                break
             c = key[PO + q]
             if c == n + u:
                 Q.append((q, i, -1))
@@ -1309,7 +1313,7 @@ class _Plan:
 
         Rows are in nominal delivery order. Each holds the step index, reward, goal flag,
         mean time, plain weight and scaled failure cdf, cumulative rescue distribution,
-        residual probability for a paid reset, and distribution of goal completion times.
+        optional RESET cutoff data, and distribution of goal completion times.
         A row reached only by rescue has no plain law. fin is the nominal final cdf.
         The failure law starts at 2**LAW_SHIFT to preserve small timing probabilities.
         Each new geometric stage updates g[t] = p*f[t] + (1-p)*g[t-1].
@@ -1334,7 +1338,8 @@ class _Plan:
         dels = self.dels
         di = bisect_left(self.dpos, a)      # the first delivery at or after a
         words = 2 * WORDS_ROW
-        last = min(n, a + L) - 1    # last step reachable by following the nominal plan
+        deadline = a + L - 1
+        last = min(n - 1, deadline)    # last step reachable by following the nominal plan
         nst = last - a + 1
         budget = RES_WORK + nst * L - nst * (nst - 1) // 2     # RES_WORK + the work of the recursion below
         used = 0                # the work of the rescues taken so far (see _rescue)
@@ -1358,7 +1363,7 @@ class _Plan:
                 rsc = None
                 if m >= 3 and used < budget:    # at least a pickup and an UNLOAD after k
                     limit = min(n - 1, last + (budget - used) // 2)
-                    rsc, scanned = self.rescue_at(k, last, limit)
+                    rsc, scanned = self.rescue_at(k, deadline, limit)
                     used += scanned
                 if rsc is not None:
                     cands = self.rescuers(k, rsc)
@@ -1418,20 +1423,16 @@ class _Plan:
             j = row[0]
             cd = _combine(items.get(j), cumulative=True)
             goals = items.get(("g", j)) if row[2] else None
-            finish = _combine(goals, cumulative=False)
-            # The disjoint goal events use untruncated survival weights. A late
-            # completion has no continuation, even when its time mass was cut off.
-            miss = 1.0
-            if goals:
-                # Preserve the complement of a nearly certain event before subtracting the others.
-                logs = [lw for lw, _, _ in goals]
-                largest = max(logs)
-                logs.remove(largest)
-                miss = max(0.0, math.fsum([-math.expm1(largest)] + [-math.exp(lw) for lw in logs]))
-            rows[ix] = row + (cd, miss, finish)
-            for dist in (cd, finish):
-                if dist is not None:
-                    words += CRED_WORDS + 4 * len(dist[1])
+            finish = _goal_law(goals, self.mdl.G) if goals else None
+            rows[ix] = row + (cd, None, finish)
+            if cd is not None:
+                words += CRED_WORDS + 4 * len(cd[1])
+            if finish is not None:
+                words += CRED_WORDS + BONUS_WORDS + (4 if finish[2] is None else 6) * len(finish[1])
+                cutoff = _cutoff(rows, ix, a, L)
+                if cutoff is not None:
+                    rows[ix] = row + (cd, cutoff, finish)
+                    words += CUTOFF_WORDS
         got = (L, rows, fin, words)
         self.laws[a] = got
         return got
@@ -1452,16 +1453,75 @@ def _rescue_reward(reward, dist, L):
     return _term(reward, LAW_ONE, (ms[i], es[i]))
 
 
-def _goal_terms(G, finish, L, V0):
-    """Return the goal reward and value after its free reset, by completion turn."""
-    reward = future = 0.0
-    first, ms, es = finish
-    for i in range(min(len(ms), L - first + 1)):
-        if ms[i]:
-            w = (ms[i], es[i])
-            reward += _term(G, LAW_ONE, w)
-            future += _term(V0[L - first - i], LAW_ONE, w)
-    return min(G, reward), future
+def _delivery(row, a, L):
+    """Package reward through L, including a rescue that beats the nominal route."""
+    j, r, _, _, wd, cdf, cd, _, _ = row
+    spare = L - (j - a + 1)
+    plain = _term(r, _cdf(cdf, spare), wd) if spare >= 0 else 0.0
+    return plain if cd is None else min(r, plain + _rescue_reward(r, cd, L))
+
+
+def _goal_law(goals, G):
+    """Cache cumulative bonuses and keep a separate exponent only if a time mass needs one."""
+    first, ms, es = _combine(goals, cumulative=False)
+    wide = False
+    for i, e in enumerate(es):
+        if e >= -1021:      # normal or zero, so ldexp is exact
+            ms[i] = math.ldexp(ms[i], e)
+            es[i] = 0
+        else:
+            wide = True
+    if not wide:
+        es = None
+    bonuses = array("d")
+    reward = 0.0
+    for i, m in enumerate(ms):
+        reward += _term(G, LAW_ONE, (m, es[i])) if es is not None and es[i] else G * m
+        bonuses.append(min(G, reward))
+    return first, ms, es, bonuses
+
+
+def _cutoff(rows, ix, a, L):
+    """Price the whole prefix through a fixed turn D. Only goals by D avert a paid RESET."""
+    j, _, _, mu, _, _, _, _, finish = rows[ix]
+    if mu >= L - RESET_STEPS:
+        return None
+    cut = max(j - a + 1, math.ceil(mu))
+    if cut + RESET_STEPS >= L:
+        return None      # waiting dominates at every horizon served by this law
+    first, ms, es, _ = finish
+    end = min(len(ms), cut - first + 1)
+    miss = math.fsum([1.0] + [-(ms[i] if es is None else math.ldexp(ms[i], es[i]))
+                              for i in range(end)])
+    if miss <= 0.0:
+        return None
+    income = 0.0
+    for k in range(ix + 1):
+        row = rows[k]
+        income += _delivery(row, a, cut)
+        goal = row[-1]
+        if goal is not None and goal[0] <= cut:
+            bonuses = goal[3]
+            income += bonuses[min(cut - goal[0], len(bonuses) - 1)]
+    return cut, income, miss
+
+
+def _goal_terms(G, finish, L, V0, until=None):
+    """Credit only completions through the deadline. The next cycle still ends at L."""
+    first, ms, es, bonuses = finish
+    n = min(len(ms), (L if until is None else until) - first + 1)
+    if n <= 0:
+        return 0.0, 0.0
+    left = L - first
+    future = 0.0
+    if es is None:
+        for i in range(n):
+            future += ms[i] * V0[left - i]
+    else:
+        for i in range(n):
+            value = V0[left - i]
+            future += _term(value, LAW_ONE, (ms[i], es[i])) if es[i] else ms[i] * value
+    return min(G, bonuses[n - 1]), future
 
 
 def _term(r, pf, w):
@@ -1695,30 +1755,31 @@ class Controller:
 
     def _eval(self, pl, i, L):
         """Best prefix value and delivery count, with zero for an immediate RESET.
-        A successful goal starts the next cycle on its completion turn. Other branches
-        estimate the time of a paid RESET using the nominal mean (proof, E.1 and F.3).
+        For a goal, compare waiting through L with paying for RESET at a fixed deadline
+        if unfinished. Neither rule can spend income earned after its deadline (E.1).
         """
         best = self._V(L - RESET_STEPS)
         bestk = 0
         acc = 0.0
-        k = 0
         G = self.m.G
         eps = 1e-9 * self.m.unit    # the tie tolerance, 1e-9 of the problem's reward unit
-        for j, r, isgoal, mu, wd, cdf, cd, miss, finish in self._law(pl, i, L)[1]:
-            k += 1
-            sp = L - (j - i + 1)
-            # A rescue can beat the nominal route, even when sp is negative.
-            t = _term(r, _cdf(cdf, sp), wd) if sp >= 0 else 0.0
-            if cd is not None:
-                t = min(r, t + _rescue_reward(r, cd, L))
-            acc += t
-            paid = self._V(L - mu - RESET_STEPS) if sp >= 0 else 0.0
-            if isgoal and finish is not None:
+        for k, row in enumerate(self._law(pl, i, L)[1], 1):
+            j, _, isgoal, mu, _, _, _, cutoff, finish = row
+            acc += _delivery(row, i, L)
+            if finish is not None:
                 bonus, future = _goal_terms(G, finish, L, self.V0)
                 acc += bonus
-                val = acc + (future + miss * paid)
+                val = acc + future
+                if cutoff is not None:
+                    cut, income, miss = cutoff
+                    left = L - cut - RESET_STEPS
+                    if left > 0 and self.V0[left] > 0.0:
+                        _, early = _goal_terms(G, finish, L, self.V0, cut)
+                        val = max(val, income + (early + miss * self.V0[left]))
+            elif isgoal or j - i + 1 > L:
+                val = acc
             else:
-                val = acc + paid
+                val = acc + self._V(L - mu - RESET_STEPS)
             if val > best + eps:
                 best = val
                 bestk = k

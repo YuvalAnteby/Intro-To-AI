@@ -1,5 +1,5 @@
 # Use of AI
-# OpenAI Codex revised rescue and RESET scoring and added the route graph and carrier alternatives.
+# OpenAI Codex revised rescue and RESET scoring and added the route graph and local recovery searches.
 # Claude Opus 5.5 (Claude Code) wrote the original controller.
 #   - Implemented the expected-cost planner (weighted A* over trucks, ferries and
 #     packages), the plan follower that retries failed actions and replans after a truck dies or a
@@ -27,8 +27,8 @@ How it works:
   3. Acting. The plan follower handles retries, drift and replanning and compares continuing
      with RESET at each turn. When trucks can die, a bounded graph compares individual actions
      on candidate and recovery routes, including different carriers after deliveries and routes
-     with fewer risky departures. Its decision for the observed state and remaining turns takes
-     precedence wherever the graph has a route.
+     with fewer risky departures. At a gap or a planned RESET, a small search from the observed
+     state can find another way to finish the current cycle.
   4. Safety. Every returned action is checked against the legal actions of the state; if it is not
      legal, or anything fails, RESET (always legal) is returned instead. Searches have deadlines and
      memory caps, and the controller uses at most SAFETY of the time limit.
@@ -1569,7 +1569,10 @@ class Controller:
             return
         if self.cands and any(self.m.kdrive):
             try:
-                self.policy = _RouteGraph(self).build()
+                graph = _RouteGraph(self)
+                policy = graph.build()
+                self.recovery = _Recovery(graph.start)
+                self.policy = policy
             except _GraphLimit:
                 pass    # the original cycle planner remains available
             except Exception:
@@ -1855,12 +1858,11 @@ class Controller:
         L = self.game.get_steps_left()
         key = m.key_of(state)
 
-        choice = self.policy.get(key)
-        if choice is not None:
+        action = self.recovery.action(self, key, L) if self.policy else None
+        if action is not None:
             # A graph edge may change routes. Never resume a stale position after leaving the graph.
             self.plan = self.last = None
-            actions, by_time = choice
-            return actions[by_time[L]]
+            return action
 
         # where are we in the plan?
         goal_done = False
@@ -2235,7 +2237,7 @@ class _RouteGraph:
         # A death late in a route can leave a recoverable goal priced as RESET.
         # Scan in insertion order, including endpoints created by these searches.
         m = self.m
-        i = searches = 0
+        i, searches = 1, 0  # zero already has the initial policy
         while i < len(self.keys) and searches < 512 and time.perf_counter() < self.deadline:
             key = self.keys[i]
             row = self.actions[i]
@@ -2275,12 +2277,41 @@ class _RouteGraph:
             pass
         return self._solve()
 
-    def _solve(self):
+    def from_state(self, key, targets, restart, budget):
+        # Node zero is now a boundary. Search only until the next goal or paid RESET.
+        now = time.perf_counter()
+        self.deadline = now + 0.25 * budget
+        self.stop = now + budget
+        self.room = min(self.room, 3200, 1000000 // self.c.H, 300000 // len(key))
+        if self.room < 4:
+            raise _GraphLimit
+        self._node(key)
+        m = self.m
+        try:
+            self._routes(key, targets, range(m.T), 1.0)
+            if m.T > 1 or m.F:
+                cautious = [cost + RISK_EXTRA * kill for cost, kill in zip(m.cdrive, m.kdrive)]
+                self._offer(key, targets, range(m.T), 1.0, 1.6, cautious)
+            while self.queue and len(self.expanded) < 36 and time.perf_counter() < self.deadline:
+                neg, i = heapq.heappop(self.queue)
+                if i == 0 or i in self.expanded:
+                    continue
+                self.expanded.add(i)
+                after = self.keys[i]
+                rest = m.feasible(after)
+                if rest:
+                    self._offer(after, rest, range(m.T), -neg)
+            self._finish_routes()
+        except _GraphLimit:
+            pass
+        return self._solve(restart)
+
+    def _solve(self, restart=None):
         n = len(self.actions)
         H = self.c.H
         choices = [bytearray(H + 1) for _ in range(n)]
         prev = [0.0] * n
-        start = [0.0]
+        start = [0.0] if restart is None else restart
         for L in range(1, H + 1):
             if time.perf_counter() >= self.stop:
                 raise _GraphLimit
@@ -2297,7 +2328,62 @@ class _RouteGraph:
                     if value > values[i]:
                         values[i] = value
                         choices[i][L] = a
-            start.append(values[0])
+            if restart is None:
+                start.append(values[0])
+            else:
+                # Successful final UNLOADs in the next row read this through prev[0].
+                values[0] = restart[L]
             prev = values
+        self.start = start
         return {key: (tuple(self.actions[i]), choices[i]) for key, i in self.index.items()
-                if len(self.actions[i]) > 1}
+                if len(self.actions[i]) > 1 and (restart is None or i != 0)}
+
+
+class _Recovery:
+    """Try another route from an observed gap. Keep the original start values (proof, E.10)."""
+
+    def __init__(self, restart):
+        self.restart = restart
+        self.current = {}
+        self.cache = OrderedDict()
+        self.spent = 0.0
+
+    def _search(self, c, key):
+        if key in self.cache:
+            self.cache.move_to_end(key)
+            return self.cache[key]
+        budget = min(0.4, 0.04 * c.limit - self.spent, 0.25 * c._left())
+        if budget < 0.01:
+            return {}
+        now = time.perf_counter()
+        result = {}
+        try:
+            targets = c.m.feasible(key)
+            if targets:
+                result = _RouteGraph(c).from_state(key, targets, self.restart, budget)
+        except _GraphLimit:
+            pass    # an unfinished table cannot displace the existing decision
+        finally:
+            self.spent += time.perf_counter() - now
+        self.cache[key] = result
+        if len(self.cache) > 8:
+            self.cache.popitem(last=False)
+        return result
+
+    def action(self, c, key, L):
+        original = c.policy.get(key)
+        if key != c.K0:
+            row = self.current.get(key)
+            if row and row[1][L]:
+                return row[0][row[1][L]]
+        self.current = {}
+        if original and original[1][L]:
+            return original[0][original[1][L]]
+        # Let an uncovered plan follower finish its route. Never start a local graph at K0.
+        if key != c.K0 and (original or c.plan is None):
+            table = self._search(c, key)
+            row = table.get(key)
+            if row and row[1][L]:
+                self.current = table
+                return row[0][row[1][L]]
+        return "RESET" if original else None

@@ -1,5 +1,5 @@
 # Use of AI
-# OpenAI Codex revised rescue timing, probability arithmetic and RESET scoring after review.
+# OpenAI Codex revised rescue and RESET scoring and added the finite-horizon route graph.
 # Claude Opus 5.5 (Claude Code) wrote the original controller.
 #   - Implemented the expected-cost planner (weighted A* over trucks, ferries and
 #     packages), the plan follower that retries failed actions and replans after a truck dies or a
@@ -27,9 +27,9 @@ How it works:
   3. Acting. The controller follows the chosen plan. A failed action is simply repeated (nothing
      changed). A drifted ferry sails again. A dead truck triggers replanning from the current state.
      At every step the value of continuing is compared with RESET, using the probability of finishing
-     each delivery in the steps left, and a lower bound on the chance that truck deaths do not stop it
-     (another truck can take over a dead truck's packages). After the goal is reached, the next cycle
-     is chosen again.
+     each delivery in the steps left. When truck deaths are possible, a bounded graph also compares
+     individual actions on candidate and recovery routes, including retries, deaths and ferry drift.
+     At states covered by this graph its finite-horizon decision takes precedence.
   4. Safety. Every returned action is checked against the legal actions of the state; if it is not
      legal, or anything fails, RESET (always legal) is returned instead. Searches have deadlines and
      memory caps, and the controller uses at most SAFETY of the time limit.
@@ -1547,6 +1547,7 @@ class Controller:
         self.cache = {}
         self.V0 = [0.0]
         self.cands = []
+        self.policy = {}
         self.bugs = 0
         self.errors = 0
         self.checked = False    # whether the current use of the plan has had its first re-pick check
@@ -1565,6 +1566,14 @@ class Controller:
         except Exception:
             self.errors += 1000
             self.m = None
+            return
+        if self.cands and any(self.m.kdrive):
+            try:
+                self.policy = _RouteGraph(self).build()
+            except _GraphLimit:
+                pass    # the original cycle planner remains available
+            except Exception:
+                self.errors += 1
 
     # ------------------------------------------------------------------ time
 
@@ -1846,6 +1855,13 @@ class Controller:
         L = self.game.get_steps_left()
         key = m.key_of(state)
 
+        choice = self.policy.get(key)
+        if choice is not None:
+            # A graph edge may change routes. Never resume a stale position after leaving the graph.
+            self.plan = self.last = None
+            actions, by_time = choice
+            return actions[by_time[L]]
+
         # where are we in the plan?
         goal_done = False
         failed = False      # the last action failed: its key did not change, or its ferry drifted
@@ -2009,3 +2025,205 @@ class Controller:
             if k > 0 and v > best:
                 best, bp = v, c
         return bp
+
+
+class _GraphLimit(Exception):
+    """The optional route graph reached its work or storage limit."""
+
+
+class _RouteGraph:
+    """Finite-horizon decisions on a bounded set of routes (proof, E.9).
+
+    Merge equal world keys, then search for alternatives at risky departures,
+    deaths and drift landings. A state with no route is valued as a paid RESET.
+    The controller can still replan there. Only the action table survives construction.
+    """
+
+    def __init__(self, controller):
+        self.c = controller
+        self.m = controller.m
+        # Count nodes and non-RESET actions. Bound both the table and the sizes of the keys.
+        self.room = min(24000, 6000000 // controller.H, 3000000 // len(controller.K0))
+        now = time.perf_counter()
+        budget = min(2.0, 0.02 * controller.limit, 0.2 * controller._left())
+        if budget <= 0:
+            raise _GraphLimit
+        self.deadline = now + budget
+        self.stop = now + 2 * budget
+        self.index = {}
+        self.keys = []
+        self.actions = []
+        self.truck = []
+        self.sail = []
+        self.groups = set()
+        self.pending = {}
+        self.expanded = set()
+        self.queue = []
+        self._node(controller.K0)       # node zero is the start of every cycle
+
+    def _node(self, key):
+        i = self.index.get(key)
+        if i is None:
+            i = self.index[key] = len(self.actions)
+            self.keys.append(key)
+            self.actions.append({"RESET": 0})
+            self.room -= 1
+        return i
+
+    def _action(self, i, action):
+        row = self.actions[i]
+        a = len(row)
+        if a >= 256:
+            raise _GraphLimit
+        row[action] = a
+        self.room -= 1
+        return a
+
+    def _schedule(self, i, priority):
+        # Order the limited recovery searches. These priorities never enter the value table.
+        if i not in self.expanded and priority > self.pending.get(i, 0.0):
+            self.pending[i] = priority
+            heapq.heappush(self.queue, (-priority, i))
+
+    def _sails(self, st, reach):
+        # Every destination except the current port is a legal command. Its outcome
+        # law is independent of the source, even if a truck is aboard.
+        m = self.m
+        f, target = st.sail
+        pos = m.FO + f
+        key = list(st.before)
+        key[pos] = -1
+        group = tuple(key)
+        if group in self.groups:
+            return
+        ports = m.fports[f]
+        if len(ports) ** 2 > self.room:
+            raise _GraphLimit
+        self.groups.add(group)
+        ids = []
+        for port in ports:
+            key[pos] = port
+            ids.append(self._node(tuple(key)))
+        if any(len(self.actions[i]) + len(ports) - 1 > 256 for i in ids):
+            raise _GraphLimit
+        fid = m.fids[f]
+        q = self.c.game.ferry_success_prob[fid]
+        drift = (1.0 - q) / (len(ports) - 1)
+        for j, dest in zip(ids, ports):
+            sources = []
+            for i, src in zip(ids, ports):
+                if i != j:
+                    a = self._action(i, "SAIL{%d,%d,%d}" % (fid, src, dest))
+                    sources.append((i, a))
+            self.sail.append((j, q, drift, sources))
+        # The sail commands already allow retries. Look for an alternative from land
+        # so the weighted search cannot just suggest sailing to the same port again.
+        if drift and len(ports) > 2:
+            for t in range(m.T):
+                if st.before[t] != m.n + f:
+                    continue
+                for i, port in zip(ids, ports):
+                    if port != st.before[pos] and port != target:
+                        exit_steps = m.expand(self.keys[i], [("E", t, f)], self.c.K0)
+                        self._add(exit_steps)   # one DISEMBARK, no further sail
+                        self._schedule(self.index[exit_steps[0].after], reach * drift)
+
+    def _add(self, steps, reach=1.0):
+        m = self.m
+        for st in steps:
+            if self.room < 4 or time.perf_counter() >= self.deadline:
+                raise _GraphLimit
+            if st.sail is not None:
+                self._sails(st, reach)
+                continue
+            i = self._node(st.before)
+            j = self._node(st.after)
+            t = st.tk
+            s = m.sact[t]
+            d = m.dprob[t] if st.kill else 0.0
+            dead = 0
+            if d:
+                # The engine checks death before moving or boarding. Only the alive bit changes.
+                key = list(st.before)
+                key[m.PO + m.P + t] = False
+                key = tuple(key)
+                dead = self._node(key)
+                self._schedule(dead, reach * st.kill)
+                # A failed drive leaves a loaded truck at the same dock. A new search
+                # there can offer boarding instead of risking several more road moves.
+                if (m.F and st.after[t] < m.n and st.before[t] in st.before[m.FO:m.PO]
+                        and m.n + t in st.before[m.PO:m.PO + m.P]):
+                    self._schedule(i, reach * (1 - d) * (1 - s))
+                reach *= st.surv
+            if st.action in self.actions[i]:
+                continue
+            reward = m.rmean[st.pkg] if st.pkg >= 0 else 0.0
+            if st.goal:
+                reward += m.G
+            a = self._action(i, st.action)
+            self.truck.append((i, a, j, reward, (1 - d) * s, (1 - d) * (1 - s), d, dead))
+
+    def _routes(self, key, targets, trucks, reach):
+        # One short search for the whole set and a few valuable single deliveries.
+        m = self.m
+        if not targets:
+            return
+        subsets = [targets]
+        if len(targets) > 1:
+            subsets.extend([p] for p in sorted(targets, key=lambda p: -m.rmean[p])[:3])
+        for subset in subsets:
+            now = time.perf_counter()
+            if now >= self.deadline or self.room < 4:
+                raise _GraphLimit
+            result = m.search(key, subset, trucks, range(m.F), min(self.deadline, now + 0.018), 4.0, 512)
+            if result is not None:
+                self._add(m.expand(key, result[0], self.c.K0), reach)
+
+    def build(self):
+        m = self.m
+        for plan in self.c.cands:
+            self._add(plan.steps)
+        try:
+            # The cheapest nominal plans can all use the same fragile carrier.
+            # Offer alternatives using the safest trucks first.
+            targets = m.feasible(self.c.K0)
+            for risk in sorted(set(m.kdrive))[:-1][:4]:
+                trucks = [t for t in range(m.T) if m.kdrive[t] <= risk]
+                self._routes(self.c.K0, targets, trucks, 1.0)
+            while self.queue and len(self.expanded) < 128 and time.perf_counter() < self.deadline:
+                neg, i = heapq.heappop(self.queue)
+                if i in self.expanded:
+                    continue
+                self.expanded.add(i)
+                key = self.keys[i]
+                self._routes(key, m.feasible(key), range(m.T), -neg)
+        except _GraphLimit:
+            pass    # retain the complete edges already admitted
+        return self._solve()
+
+    def _solve(self):
+        n = len(self.actions)
+        H = self.c.H
+        choices = [bytearray(H + 1) for _ in range(n)]
+        prev = [0.0] * n
+        start = [0.0]
+        for L in range(1, H + 1):
+            if time.perf_counter() >= self.stop:
+                raise _GraphLimit
+            values = [start[max(0, L - RESET_STEPS)]] * n
+            for i, a, j, reward, success, retry, death, dead in self.truck:
+                value = success * (reward + prev[j]) + retry * prev[i] + death * prev[dead]
+                if value > values[i]:
+                    values[i] = value
+                    choices[i][L] = a
+            for j, q, drift, sources in self.sail:
+                # The possible sources are precisely the ports other than the commanded one.
+                value = q * prev[j] + drift * sum(prev[i] for i, _ in sources)
+                for i, a in sources:
+                    if value > values[i]:
+                        values[i] = value
+                        choices[i][L] = a
+            start.append(values[0])
+            prev = values
+        return {key: (tuple(self.actions[i]), choices[i]) for key, i in self.index.items()
+                if len(self.actions[i]) > 1}

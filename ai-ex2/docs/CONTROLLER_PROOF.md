@@ -10,7 +10,7 @@ Line numbers such as `engine:309` refer to `ext_logistics.py`.
 How to read it:
 
 - Section 0 lists every claim and its status (proved, exact, proved only in a special case, heuristic).
-- Sections 0.1 to 0.17 record the reviews and changes. Measurements in earlier entries apply to those revisions.
+- Sections 0.1 to 0.18 record the reviews and changes. Measurements in earlier entries apply to those revisions.
 - Section 1 fixes the model and the assumptions.
 - Parts A to E are the proofs.
 - Part F lists what is not proved: heuristics, approximations, and the status of every gap found so far.
@@ -445,6 +445,27 @@ E.9 proves the recurrence for the selected actions. B.5 and B.6 bound the extra 
 The cycle planner remains available where the graph has no action besides RESET. In the deterministic
 case no truck can die, so the graph is disabled and E.4–E.7 apply unchanged.
 
+### 0.18 More than one route per carrier and delivery
+
+Even an exact comparison of the graph actions can miss the best departure. Consider roads
+0–1–2–3, a two-port ferry at 0 serving 0 and 3 with sailing success 0.36, one truck at 0 with
+s = 1 and d = 0.2, and one package from 0 to 3. All weights and capacities are one. The
+package pays 1 and the goal pays 35. After LOAD the nominal movement costs are 3·1.8 = 5.4
+by road and 1.8 + 1/0.36 + 1 ≈ 5.58 by ferry. The old graph offered only the road. There is
+no other truck to try, and a road attempt always resolves, so no retry opens another search.
+
+The road requires surviving three departures (0.8³). The ferry needs only one (0.8). With
+four turns remaining the road is better. Its delivery probability is 0.512 against 0.8·0.36
+for boarding, sailing, disembarking and unloading without a retry. With 299 turns remaining
+the ferry is better. Applying E.9 from the initial state at H = 300 gives 861.85 with only
+the road and 1,256.96 with both options, rounded to two decimals.
+
+The second search pass offers routes with fewer risky departures and lets different trucks
+handle successive deliveries. A final scan looks for ways to finish when a recovery has left
+one or two packages. A higher death cost helps propose routes. Only the physical
+one-attempt probabilities and stored rewards enter the comparison in E.9. The original graph
+edges remain available. B.5 and B.6 give the limits and F.3 explains the scope of the comparison.
+
 ---
 
 ## 1. Model and assumptions
@@ -857,11 +878,16 @@ and cleanup. Measured from the start of the constructor, the last action is retu
   hashes the current key and indexes an action table. This is part of W_t.
 - **Graph construction.** The graph gets a nominal budget b = min(2 s, 0.02·limit, 0.2·`_left()`).
   For b ≤ 0 it is skipped. The code checks the first deadline at b before adding each step and
-  before each extra search. There are at most four safer-truck sets and 128 distinct states taken
-  from the queue. Each starts at most four searches, each with at most 0.018 s of the remaining
-  budget and a 512-expansion threshold, subject to B.3. Every call to `_add` walks finite steps.
+  before each extra search. The first pass has at most four safer-truck sets and 128 distinct
+  queued starts, each with at most four searches. The second pass shares the first deadline.
+  It takes at most 128 distinct starts. Each can start two joint searches and up to
+  5·4·2 single-target searches (E.9). A final scan makes up to 512 more searches under the
+  same deadline and visits each node at most once, including new nodes. Their total number
+  is bounded by B.6. Each search has a nominal 0.018 s cap within the time left and a
+  512-expansion threshold, subject to B.3. Every call to `_add` walks finite steps.
   A sail group can call it on a single DISEMBARK, which cannot create another sail group. Queue
-  entries come only from those finite walks. The second deadline at 2b is checked before each
+  entries come from those finite walks and the second pass's initial entry for K0.
+  The second deadline at 2b is checked before each
   horizon row of the recurrence. A graph that cannot fit the initial routes or finish its table
   is discarded. Reaching a limit during optional expansion keeps already completed edges.
   Search setup, the gap between checks, allocations and cleanup can overrun either deadline.
@@ -874,7 +900,10 @@ and cleanup. Measured from the start of the constructor, the last action is retu
 **B.6 Memory.**
 
 - **Route graph.** Write N for its number of nodes, A for non-RESET actions, and K for the key
-  length 2T + F + P. A completed graph satisfies N + A ≤ min(24,000, ⌊6,000,000/H⌋, ⌊3,000,000/K⌋).
+  length 2T + F + P. Initially the allowance for N + A is min(24,000, ⌊6,000,000/H⌋, ⌊3,000,000/K⌋).
+  The second pass adds min(16,000, ⌊4,000,000/H⌋, ⌊1,500,000/K⌋) to the unused allowance.
+  Consequently N + A ≤ min(40,000, ⌊10,000,000/H⌋, ⌊4,500,000/K⌋). Clearing the search queue
+  preserves every previously allocated node and action and releases no allowance.
   A truck edge needs at most three nodes and one action. A ferry with m ports needs at most
   m nodes and m(m − 1) commands per group. The prechecks reserve enough room in both cases.
   There are at most 255 non-RESET actions at each node. The table uses N·(H + 1) bytes of
@@ -962,6 +991,10 @@ and `_replan` picked without a cap (review finding R7-1).
   - `cdrive[t]` for DRIVE and BOARD;
   - `csail[f]` for SAIL;
   - `cact[t]` for the other actions of truck t.
+- **Alternative costs.** In C.1–C.3, `cdrive` means the local cost vector in the search.
+  E.9 sometimes adds RISK_EXTRA·`kdrive[t]` to the nominal cost of each DRIVE and BOARD.
+  This preserves precisely the finite entries and multiplies the surcharge by the number of
+  edges in a macro drive. The stored travel matrices and the cycle planner always use nominal costs.
 - **Aimed ferries.** Ferry f is *aimed* (`aim[f]`, ex2.py:215–225) if m_f ≥ 3 and (1 − q_f)/(m_f − 1) > q_f. Its
   effective success probability is q̂_f = (1 − q_f)/(m_f − 1) if it is aimed and q̂_f = q_f otherwise, and
   `csail[f]` = 1/q̃_f (∞ if q̃_f = 0, that is, if q̂_f < PMIN).
@@ -1263,8 +1296,9 @@ cycle planner must therefore start from that observed key. ∎
 
 *Proof.* Equal keys determine equal states (A.2). The graph never merges states using the search
 canonicalization. The initial truck actions come from C.5. Additional searches use the same legal
-successors of C.2. Restricting the trucks eligible to move at the initial key removes choices, and
-all other trucks remain in the state for loads and ferry occupancy. The predecessor chain of a
+successors of C.2. Restricting truck actions to a subset at any search start removes choices.
+All trucks remain in the state for loads and ferry occupancy, including those carried by a SAIL.
+The alternative costs change no successor condition or effect. The predecessor chain of a
 successful search consists of actual generated successors (C.3), so `_Model.expand` yields legal
 steps from the new start key. A DRIVE or BOARD death changes only the acting truck's alive flag.
 This gives the exact key from which to plan a recovery.
@@ -2164,7 +2198,7 @@ over C, up to (2H+1)·ε. The controller is not limited to cycle policies:
 **E.9 Finite-horizon decisions on a route graph.**
 
 **Construction.** With a nonempty candidate set and some positive modeled kill probability,
-`_RouteGraph` (ex2.py:2034–2202) first adds the initial routes. Nodes are world keys including the alive flags.
+`_RouteGraph` (ex2.py:2034–2276) first adds the initial routes. Nodes are world keys including the alive flags.
 Only identical keys share actions. K0 has index zero. Every node allows RESET. Repeated
 traversals of a truck action at the same key add no extra choice. At a sail step, the graph
 includes every legal command on that ferry for each possible dock with the other fields fixed.
@@ -2188,9 +2222,39 @@ The next searches add choices. They cannot change the transition law of a stored
   by mean reward. It uses weighted search with weight 4 and the limits of B.5. This need not find
   all routes or any globally optimal one.
 
+**Second pass** (ex2.py:2191–2232). `_alternatives` keeps the graph, clears the pending and
+expanded sets and seeds a new queue at K0. Death, retry and landing searches use the priorities
+above. In addition, a single-target route ending without a goal schedules its actual final key.
+Its priority is the starting priority multiplied by the survival factors along the route. The
+key records all deliveries made on the way. A later search can select a different truck, even
+when the first truck is still alive. A goal already leads back to K0.
+
+- If the feasible set contains at least two packages, the pass tries the whole set with all
+  trucks, once at nominal cost with weight 4 and once at the higher departure cost with weight 2.
+- For up to five feasible packages in decreasing order of mean reward, it tries individual
+  carriers. If the package is in a live truck, only that truck can deliver it acting alone.
+  Otherwise let x be the pickup or rescue location. Rank live trucks of sufficient capacity by
+  travel to x plus two handling costs plus travel from x to the destination, using the nominal
+  travel rows of F.1. Try up to four with finite estimates. This ranking ignores some constraints,
+  including cargo already occupying capacity. The search checks the actual constraints.
+- Single-carrier searches use weight 1.2. They try nominal costs, then the higher costs if the
+  truck has a positive kill probability and there is a ferry. With a ferry even a single truck
+  can trade extra sailing time for fewer road departures (§0.18).
+- The higher cost is `cdrive[t] + RISK_EXTRA·kdrive[t]` per road edge or BOARD. This is a
+  heuristic to generate alternatives, with the nominal guide unchanged. No cost or search
+  priority is added to a reward, a probability or a continuation value.
+
+**Finishing routes** (ex2.py:2234–2249). A death may leave a package in a truck very close
+to its destination. If the queues miss that state, the graph would assign it only RESET
+even if another truck could finish the goal. The final scan visits nodes in insertion order.
+At a node with only RESET and at most two packages still undelivered, it tries one nominal
+search with weight 4 for the nonempty feasible subset using all trucks. Any new endpoints
+join the same scan, subject to B.5 and B.6. The zero scheduling priority suppresses more
+queue entries. It leaves the probabilities of the resulting actions unchanged.
+
 **Theorem E.9.** Fix the constructed graph. Assume A-RNG and A-FP. Let U_L(i) be the best expected
 sum of stored rewards achievable from node i in L turns using only its graph actions, including
-RESET at nodes with no other action. Then `_solve` (ex2.py:2204–2229) computes U_L(i) and a maximizing action for
+RESET at nodes with no other action. Then `_solve` (ex2.py:2278–2303) computes U_L(i) and a maximizing action for
 each positive L ≤ H.
 
 *Proof.* U₀(i) = 0. At positive L initialize the row with the RESET value
@@ -2215,6 +2279,12 @@ expectations and storing the index of a maximizing action proves the claim. A ch
 on a death or drift only after it is observed. Every action consumes at least one turn. Therefore
 0 ≤ U_L(i) ≤ L·S with S from E.2a. The unweighted ferry sum uses at most 255 such entries by B.6,
 within the exponent headroom of E.2a. Rounding may change close decisions. ∎
+
+**Corollary (adding actions).** Fix the first pass and assume the table finishes. The second
+pass and final scan preserve every old policy as an available option. Old actions keep their
+outcomes and RESET remains possible even at an endpoint with new actions. Hence under the same
+assumptions the optimum at any old node and horizon can only stay the same or increase. This
+comparison fixes the first graph, which can vary across runs because searches have deadlines.
 
 **Scope.** The graph optimum concerns its own restricted actions. At nodes with only RESET and
 at keys outside the graph, the controller can instead invoke the cycle planner. Conversely the
@@ -2263,6 +2333,10 @@ the carrying truck itself must disembark, at its own cost, before anything else 
 
 **Lemma F.1 (hlow is admissible, for any trucks).** For every node s of a search, hlow(s) ≤ c\*(s), the least cost of
 a search path from s to a goal node (C.3). The trucks may differ in s_t and d_t.
+
+It suffices to prove this for the nominal costs used to compute hlow. The alternative searches
+of E.9 preserve the same successors and raise or preserve each step cost. Their least path cost
+is therefore at least the nominal one for the same targets and active trucks.
 
 *What hlow is* (ex2.py:466–526). hlow(s) = hand(s) + max over undelivered targets p of J_p(s), with:
 
@@ -2496,7 +2570,8 @@ therefore gives no comparison of the actual rewards of two controller versions.
 
 The status entries and measured results below describe the revisions in which the findings were addressed.
 Sections 0.15 and 0.16 record the change from `_mix` to timed completions and fixed deadlines.
-Section 0.17 adds the decision rule of E.9. D.6, D.7 and E.1 define the cycle planner.
+Sections 0.17 and 0.18 describe the decision rule of E.9 and its route searches.
+D.6, D.7 and E.1 define the cycle planner.
 
 The first version listed five gaps of its own, (a) to (e). A review of that version found nine problems, R1 to R9.
 Each was reproduced with a small problem before anything was changed (my own script, not the course checker). None of
@@ -2729,6 +2804,7 @@ Section 0.15 gives the analytical examples for R15. Section 0.16 gives the slow-
 | R16-D1 | This table ended at review 14. | Added the two later reviews and marked the superseded calculations. |
 | R16-P1 | The AI-use disclosure changed. | The header credits the original controller and the subsequent revisions separately. |
 | R17 | A fixed route can miss profitable recoveries and safer departures. | Combine routes by observed key, add alternatives from selected outcomes and compare actions turn by turn (C.9, E.9). |
+| R18 | A useful departure can be absent even when the truck is fixed. A delivery or a death can leave no route for a different truck to continue. | Keep the first graph, try higher departure costs and individual carriers, and search for ways to finish at endpoints with up to two packages left (§0.18, E.9). Search coverage remains limited. |
 
 Since the thirteenth review, the rows above from P7-1 to R12-4 that end "still a heuristic" are superseded: the
 weights are no longer a heuristic credit but the lower bound of D.6 for ψ, and each of those examples is listed with
@@ -2759,6 +2835,7 @@ time in which a build is useful.
 | Constant | Value | Used for |
 |---|---|---|
 | KAPPA | 4.0 | death penalty in plan costs |
+| RISK_EXTRA | 20.0 | additional penalty per expected death in selected graph searches only (E.9) |
 | BETA | 0.35 | the heuristic's share of the other packages' travel |
 | SAFETY | 0.45 | share of the time limit the controller allows itself |
 | MAX_NODES | 250,000 | canonical nodes per search; heap, `par` and `hcache` get 3·MAX_NODES |
@@ -2786,8 +2863,9 @@ time in which a build is useful.
 | skip margin | 10⁻⁹·(unit + Σ r̄ + G + V0[H]) | the replan skip test (Cor. F.2) |
 | `_pick` budget | min(1.5 s, 0.2·left), only if left ≥ 0.5 s | searches during the run |
 | Graph construction | b = min(2 s, 0.02·limit, 0.2·left) | first deadline at b, second at 2b (B.5) |
-| Graph searches | 4 safer-truck sets, 128 queued starts, up to 4 searches per start | weight 4, 512 expansion threshold, nominal 0.018 s per search (B.3, E.9) |
-| Graph storage | 24,000 nodes plus route actions combined, 6,000,000 positive-horizon entries and 3,000,000 key slots | budgets applied together as in B.6 |
+| Graph searches | 4 safer-truck sets, up to 128 queued starts per pass | up to 4 searches per start on the first pass and 42 on the second, 512 expansion threshold, nominal 0.018 s per search (B.3, B.5, E.9) |
+| Finishing routes | up to 512 searches at endpoints with at most two packages left | same time and storage limits (B.5, B.6, E.9) |
+| Graph storage | up to 40,000 nodes plus route actions combined, 10,000,000 positive-horizon entries and 4,500,000 key slots | two allowances applied as in B.6 |
 
 ---
 
@@ -2796,7 +2874,7 @@ time in which a build is useful.
 These results were reported for the earlier revisions. The most recent runs here used `3b15c44`.
 They used the author's generators and hand-built examples in-process against `ext_logistics.py`.
 They did not use the course checker or Assignment 1 maps. Timing, memory and reward measurements
-below have not been repeated for the changes in §§0.15–0.17.
+below have not been repeated for the changes in §§0.15–0.18.
 
 1. **Lemma A.4.** On 2,402 states, `_legal(S)` was compared with two references:
    - the course's `ex2_random.legal_actions`;

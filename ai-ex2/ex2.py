@@ -1,5 +1,5 @@
 # Use of AI
-# OpenAI Codex revised rescue and RESET scoring and added the finite-horizon route graph.
+# OpenAI Codex revised rescue and RESET scoring and added the route graph and carrier alternatives.
 # Claude Opus 5.5 (Claude Code) wrote the original controller.
 #   - Implemented the expected-cost planner (weighted A* over trucks, ferries and
 #     packages), the plan follower that retries failed actions and replans after a truck dies or a
@@ -24,12 +24,11 @@ How it works:
      fewest steps, and growing subsets. A value table
      V0[L] (best expected reward with L steps left at the initial state) is built over these plans by
      finite-horizon dynamic programming; it says how many deliveries to make before a RESET.
-  3. Acting. The controller follows the chosen plan. A failed action is simply repeated (nothing
-     changed). A drifted ferry sails again. A dead truck triggers replanning from the current state.
-     At every step the value of continuing is compared with RESET, using the probability of finishing
-     each delivery in the steps left. When truck deaths are possible, a bounded graph also compares
-     individual actions on candidate and recovery routes, including retries, deaths and ferry drift.
-     At states covered by this graph its finite-horizon decision takes precedence.
+  3. Acting. The plan follower handles retries, drift and replanning and compares continuing
+     with RESET at each turn. When trucks can die, a bounded graph compares individual actions
+     on candidate and recovery routes, including different carriers after deliveries and routes
+     with fewer risky departures. Its decision for the observed state and remaining turns takes
+     precedence wherever the graph has a route.
   4. Safety. Every returned action is checked against the legal actions of the state; if it is not
      legal, or anything fails, RESET (always legal) is returned instead. Searches have deadlines and
      memory caps, and the controller uses at most SAFETY of the time limit.
@@ -48,6 +47,7 @@ id = ["212152896"]
 INF = float("inf")
 
 KAPPA = 4.0         # extra plan cost (in steps) per expected truck death
+RISK_EXTRA = 20.0   # additional death cost for suggesting alternative routes only
 BETA = 0.35         # how much of the movement of the other packages the heuristic adds
 SAFETY = 0.45       # share of the time limit this controller allows itself
 RESET_STEPS = 5
@@ -393,13 +393,13 @@ class _Model:
 
     # ------------------------------------------------------------------ search
 
-    def search(self, key, tgt, act_trucks, act_ferries, deadline, weight, max_exp, ub=INF):
-        """Weighted A* on the deterministic expected-cost model. Returns (macro actions, cost) or None.
-        Nodes whose cost reaches ub are dropped (ub is the cost of a plan found before)."""
+    def search(self, key, tgt, act_trucks, act_ferries, deadline, weight, max_exp, ub=INF, drive_cost=None):
+        """Weighted A* returns (macros, cost) below ub or None. Higher departure costs keep the nominal guide."""
         n, T, F, P = self.n, self.T, self.F, self.P
         FO, PO = 1 + T, 1 + T + F
         cap, w, goal = self.cap, self.w, self.goal
-        cact, cdrive, csail = self.cact, self.cdrive, self.csail
+        cact, csail = self.cact, self.csail
+        cdrive = self.cdrive if drive_cost is None else drive_cost
         rd, comp, DT, relay = self.rd, self.comp, self.DT, self.relay
         fports, fcap = self.fports, self.fcap
         row = self.row
@@ -2035,7 +2035,7 @@ class _RouteGraph:
     """Finite-horizon decisions on a bounded set of routes (proof, E.9).
 
     Merge equal world keys, then search for alternatives at risky departures,
-    deaths and drift landings. A state with no route is valued as a paid RESET.
+    deaths, drift landings and deliveries. A state with no route is valued as a paid RESET.
     The controller can still replan there. Only the action table survives construction.
     """
 
@@ -2099,13 +2099,13 @@ class _RouteGraph:
         ports = m.fports[f]
         if len(ports) ** 2 > self.room:
             raise _GraphLimit
-        self.groups.add(group)
         ids = []
         for port in ports:
             key[pos] = port
             ids.append(self._node(tuple(key)))
         if any(len(self.actions[i]) + len(ports) - 1 > 256 for i in ids):
             raise _GraphLimit
+        self.groups.add(group)
         fid = m.fids[f]
         q = self.c.game.ferry_success_prob[fid]
         drift = (1.0 - q) / (len(ports) - 1)
@@ -2162,6 +2162,20 @@ class _RouteGraph:
                 reward += m.G
             a = self._action(i, st.action)
             self.truck.append((i, a, j, reward, (1 - d) * s, (1 - d) * (1 - s), d, dead))
+        return reach
+
+    def _offer(self, key, targets, trucks, reach, weight=4.0, drive_cost=None, extend=False):
+        now = time.perf_counter()
+        if now >= self.deadline or self.room < 4:
+            raise _GraphLimit
+        m = self.m
+        result = m.search(key, targets, trucks, range(m.F), min(self.deadline, now + 0.018),
+                          weight, 512, drive_cost=drive_cost)
+        if result is not None:
+            steps = m.expand(key, result[0], self.c.K0)
+            arrived = self._add(steps, reach)
+            if extend and steps and not steps[-1].goal:
+                self._schedule(self.index[steps[-1].after], arrived)
 
     def _routes(self, key, targets, trucks, reach):
         # One short search for the whole set and a few valuable single deliveries.
@@ -2172,12 +2186,67 @@ class _RouteGraph:
         if len(targets) > 1:
             subsets.extend([p] for p in sorted(targets, key=lambda p: -m.rmean[p])[:3])
         for subset in subsets:
-            now = time.perf_counter()
-            if now >= self.deadline or self.room < 4:
-                raise _GraphLimit
-            result = m.search(key, subset, trucks, range(m.F), min(self.deadline, now + 0.018), 4.0, 512)
-            if result is not None:
-                self._add(m.expand(key, result[0], self.c.K0), reach)
+            self._offer(key, subset, trucks, reach)
+
+    def _carriers(self, key, p):
+        # A single active truck cannot take a package from another live truck.
+        m = self.m
+        alive = key[m.PO + m.P:]
+        x = key[m.PO + p]
+        if x >= m.n:
+            if alive[x - m.n]:
+                return [x - m.n]
+            x = key[x - m.n]  # a dead truck is on land
+        options = []
+        for t in range(m.T):
+            if alive[t] and m.cap[t] >= m.w[p]:
+                cost = m.trow(key, t)[x] + 2 * m.cact[t] + m.DT[t][x][m.goal[p]]
+                if cost < INF:
+                    options.append((cost, t))
+        return [t for _, t in sorted(options)[:4]]
+
+    def _alternatives(self):
+        # Keep all previous routes. Start a fresh queue so a delivery can lead to
+        # a different carrier for the next package, even at a previously visited key.
+        m = self.m
+        self.room += min(16000, 4000000 // self.c.H, 1500000 // len(self.c.K0))
+        self.pending.clear()
+        self.expanded.clear()
+        self.queue.clear()
+        self._schedule(0, 1.0)
+        cautious = [cost + RISK_EXTRA * kill for cost, kill in zip(m.cdrive, m.kdrive)]
+        while self.queue and len(self.expanded) < 128 and time.perf_counter() < self.deadline:
+            neg, i = heapq.heappop(self.queue)
+            if i in self.expanded:
+                continue
+            self.expanded.add(i)
+            key = self.keys[i]
+            targets = m.feasible(key)
+            if len(targets) > 1:
+                self._offer(key, targets, range(m.T), -neg)
+                self._offer(key, targets, range(m.T), -neg, 2.0, cautious)
+            for p in sorted(targets, key=lambda p: -m.rmean[p])[:5]:
+                for t in self._carriers(key, p):
+                    self._offer(key, [p], [t], -neg, 1.2, extend=True)
+                    if m.F and m.kdrive[t]:
+                        self._offer(key, [p], [t], -neg, 1.2, cautious, extend=True)
+
+    def _finish_routes(self):
+        # A death late in a route can leave a recoverable goal priced as RESET.
+        # Scan in insertion order, including endpoints created by these searches.
+        m = self.m
+        i = searches = 0
+        while i < len(self.keys) and searches < 512 and time.perf_counter() < self.deadline:
+            key = self.keys[i]
+            row = self.actions[i]
+            i += 1
+            if len(row) > 1 or key[m.PO:m.PO + m.P].count(-1) < m.P - 2:
+                continue
+            targets = m.feasible(key)
+            if targets:
+                # No further priority queue pass. Newly added nodes join this scan.
+                self._offer(key, targets, range(m.T), 0.0)
+                searches += 1
 
     def build(self):
         m = self.m
@@ -2199,6 +2268,11 @@ class _RouteGraph:
                 self._routes(key, m.feasible(key), range(m.T), -neg)
         except _GraphLimit:
             pass    # retain the complete edges already admitted
+        try:
+            self._alternatives()
+            self._finish_routes()
+        except _GraphLimit:
+            pass
         return self._solve()
 
     def _solve(self):

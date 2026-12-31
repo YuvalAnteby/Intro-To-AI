@@ -14,16 +14,16 @@ proofs. Part H lists what is **not** proved. Part I lists numerical checks, whic
 | # | Claim | Status | Where |
 |---|---|---|---|
 | L1 | Every string returned by `choose_next_action` is a legal action in the state it was given. | **Proved** (A-ENG, A-PY) | Thm A.2 |
-| L2 | Every method call terminates. From the first step that starts after `GUARD` of the time limit is used, no route is searched and the graph is solved at most ⌈H/DEPTH⌉ more times. | **Proved** | Lemmas G.1, G.2 |
-| L3 | A run stays inside the time limit 0.5·H + 20 s. | **Not provable** (depends on the machine). The work that is not checked against the clock is listed and bounded in operations. | G.3 |
+| L2 | Every method call terminates. From the first step that starts after `GUARD` of the time limit is used, no route is searched and the graph is solved at most ⌈H/DEPTH⌉ more times. | **Proved** for normal execution | Lemmas G.1, G.2 |
+| L3 | A run stays inside the time limit 0.5·H + 20 s. | **No guarantee** (depends on the machine). G.3 estimates the main costs between clock checks. | G.3 |
 | O1 | From two consecutive states, the action and the reward, the controller recovers exactly which random checks the engine made and how each came out. | **Proved** (A-ENG, A-FP) | Thm B.1 |
 | O2 | The stored parameters are the exact Bayesian posterior of every reliability, although the controller itself chose which actions to try. | **Proved** (A-ENG, A-RNG) | Thm C.1 |
-| O3 | With probability at least 1 − δ, at every moment of the run every reliability estimate is within an explicit distance of the truth, which falls like 1/√n. | **Proved** (A-ENG, A-RNG) | Thm C.3 |
+| O3 | With probability at least 1 − δ, the simultaneous error bound holds for every reliability with at least one check, including the clipping term. | **Proved** (A-ENG, A-RNG) | Thm C.3 |
 | O4 | The reward estimate of a package converges to its true mean when it is delivered again and again. | **Proved** (A-ENG, A-RNG) | Thm C.4 |
-| P1 | Every action that is put in the graph is legal where it is used, and its outcomes and their chances in the graph are those of the engine under the estimates. | **Proved** (A-ENG) | Lemmas D.1, D.2 |
+| P1 | Every action that is put in the graph is legal where it is used, and its outcomes and their chances in the graph are those of the engine under the estimates. | **Proved** (A-ENG, A-ID) | Lemmas D.1, D.2 |
 | P2 | The array `start` of `solve` holds the best expected reward, under the estimates, among all policies that use only actions of the graph and RESET. This never exceeds the true optimum of the estimated world. | **Proved** in exact arithmetic (A-FP) | Thm D.3 |
 | P3 | More routes in the graph never lower the value of P2, and a graph with every legal action has the true optimum of the estimated world. | **Proved** in exact arithmetic (A-FP) | Cor. D.6 |
-| P4 | The controller plays the action that is best, among the same policies, for the expected reward of the rest of the run plus the learning bonuses of the present cycle, all under the estimates and the graph of the last solution. | **Proved** in exact arithmetic (A-FP) | Thm D.4 |
+| P4 | The controller maximizes expected remaining reward plus the present cycle's bonuses within the stored depth, for the graph and estimates of the solution used for play. | **Proved** in exact arithmetic for normal execution on a matching graph | Thm D.4 |
 | V1 | Not knowing the rewards can only be improved by learning: the value of learning is never negative, and is at most E[V\*(r)] − V\*(E r). | **Proved** | Thm E.2 |
 | V2 | The learning bonus is never negative, and tends to 0 as a package is delivered more often (each time it is computed; see H.5 for when). | **Proved** | Lemmas E.3, E.4 |
 | V3 | In one cycle, following the bonus costs at most the sum over the packages of their largest bonus, measured by the present estimates. Later cycles can cost this again, with the bonus of that time. | **Proved** for one cycle | Thm E.5 |
@@ -75,15 +75,17 @@ key determines the state. ∎
 
 ### 1.3 Assumptions
 
-- **A-ENG.** The engine is `ext_logistics.py`. It gives `choose_next_action` the outcome of the previous action, and
-  the getters are up to date. All IDs and location numbers are integers with at most 18 digits (longer ones are refused by
-  `parse_action`).
+- **A-ENG.** The engine is `ext_logistics.py`. It gives `choose_next_action` the outcome of the previous action, the
+  getters are up to date, and IDs and locations are integers.
+- **A-ID.** For route construction and the planning proofs in D to F, IDs and locations fit the engine's 18-digit
+  action format. The final safety check in A also handles longer arguments.
 - **A-RNG.** The random numbers of the engine are independent and uniform.
 - **A-PY.** Python and numpy work as documented. The only exceptions raised are subclasses of `Exception`.
-- **A-FP.** Statements about values and probabilities are about exact arithmetic. In floating point every backup has a
-  relative rounding error of a few units of 2⁻⁵³ and only sums, products and maxima of non-negative numbers are used
-  (the one difference, q − drift, is discussed in D.3), so the errors are far below any difference that matters. This
-  last remark is an argument, not a proof.
+- **A-FP.** Numerical identities and optimality claims use exact arithmetic. Floating-point rounding can affect
+  close comparisons. See B.1 for reward subtraction and D.3 for the ferry calculation.
+
+Learning, planning and work bounds assume normal execution with sufficient resources and calls completing without
+exceptions. The safety argument in A also covers caught exceptions with the submitted setting `DEBUG = False`.
 
 ---
 
@@ -91,8 +93,8 @@ key determines the state. ∎
 
 **Theorem A.1.** For every reachable state x, `_legal(x)` is exactly the set of the legal action strings in x.
 
-*Proof.* We compare with the conditions (`_require`) of each engine function. All IDs are integers, and `%d` writes
-them as `str` does, which is the format `parse_action` accepts.
+*Proof.* We first compare the candidates with the conditions (`_require`) of each engine function. Each candidate
+uses the required name, arity and separators. The `%d` conversion writes integers without leading zeros or a plus sign.
 
 - RESET is always in the set, and always legal.
 - SAIL{f,a,b}: the engine requires that f is docked at a, b ∈ P_f and b ≠ a. The set contains exactly these.
@@ -107,7 +109,11 @@ them as `str` does, which is the format `parse_action` accepts.
   - LOAD{p,t} is legal iff p lies at l and w_p ≤ room. Second branch.
   - RESCUE{p,u,t} is legal iff p is inside u, u is dead, u stands at l, and w_p ≤ room. Third branch. The first
     branch does not hide it: it needs u = t, and t is alive.
-- Only packages in the state are listed, so a delivered package is never named. ∎
+- Only packages in the state are listed, so a delivered package is never named.
+
+Finally, `_OVERLONG_ARG` rejects exactly the candidates containing 19 consecutive digits. The separators and optional
+minus signs are outside the digits, so the remaining arguments each have at most 18 digits, as required by
+`parse_action`. RESET always passes. This last check matters because problem validation can admit longer IDs. ∎
 
 **Theorem A.2.** Every value returned by `choose_next_action(x)` is a string in A(x). If a call raises an exception
 inside the planning code, the call still returns a legal action.
@@ -154,8 +160,10 @@ only package in x.
 *RESET* makes no check, and `observe` returns at once. `observe` calls `_see` for a death check exactly in the first
 row, and then for the success check unless the truck died, as in the table. ∎
 
-*Remark (rounding).* `reward -= G` gives the drawn reward exactly when both are integers below 2⁵³, as in all course
-files we saw. In general it is off by a relative rounding error of the sum.
+*Remark (rounding).* For integer rewards and integer G, the engine adds and `observe` subtracts G in Python integer
+arithmetic. Even if the sum exceeds 2⁵³, the recovered sample is exact before its conversion to float. Every integer
+sample through 2⁵³ is exactly representable. If the engine already rounded a floating-point sum, subtraction can
+lose precision relative to a small sample.
 
 ---
 
@@ -181,8 +189,9 @@ depends on R_p only, times the uniform choice of a drift port, which does not de
 
 C(h) · ∏_t s_t^{S_t}(1−s_t)^{N_t−S_t} · ∏_t d_t^{D_t}(1−d_t)^{M_t−D_t} · ∏_f q_f^{S_f}(1−q_f)^{N_f−S_f} · ∏_p ℓ_p(R_p).
 
-Multiplied by the product of the priors this is a product of one function of each parameter, each a Beta density up to a
-constant. ∎
+Multiplication by the independent priors preserves the factorization. Each reliability factor is a Beta density up
+to normalization, with the updated parameters above. Each list R_p has its own prior weighted by ℓ_p(R_p).
+The controller only stores the Beta parameters and the observed reward samples. ∎
 
 So nothing has to be corrected for the fact that the controller prefers some actions: only the counts matter. In
 particular a DRIVE on which the truck died adds nothing to N_t.
@@ -218,14 +227,15 @@ The union over n is needed because the controller decides, from what it sees, ho
 one fixed n would not be valid at a time chosen by looking at the data.
 
 **Rewards.** For a package with n deliveries of total Σ, `packages` uses r̂ = (κ·g + Σ)/(κ + n), where g > 0 is a
-guess from the other packages and κ = inner/PRIOR_CV², with `inner` the estimated squared relative spread in a list.
+guess from all observed package means and G, and κ = inner/PRIOR_CV², with `inner` the estimated squared relative spread in a list.
 
 **Theorem C.4.** For a fixed problem, κ and g stay in a fixed bounded interval, and r̂_p → r_p almost surely as the
 number of deliveries of p grows (in an unlimited run).
 
 *Proof.* Let ρ ≥ 1 be the largest ratio of two rewards in one list. For a package with n deliveries of mean μ, every
-reward v has v/μ ∈ [1/ρ, ρ], so Σ(v/μ − 1)² ≤ n(ρ−1)² (and it is 0 for n = 1). `inner` is
-(3c² + Σ_p Σ(v/μ−1)²)/(3 + Σ_p(n_p − 1)). For n ≥ 2 we have n ≤ 2(n − 1), so inner ≤ max(c², 2(ρ−1)²), and κ is bounded.
+reward v has v/μ ∈ [1/ρ, ρ], so Σ(v/μ − 1)² ≤ n(ρ−1)² (and it is 0 for n = 1). Let S be the packages with at least
+one observation and c = LIST_CV. Then `inner` is (3c² + Σ_{p∈S} Σ(v/μ_p−1)²)/(3 + Σ_{p∈S}(n_p − 1)).
+For n ≥ 2 we have n ≤ 2(n − 1), so inner ≤ max(c², 2(ρ−1)²), and κ is bounded.
 The guess is a constant times a geometric mean of G/P (or 1) and package means, which lie between the least and the
 largest reward, so it is bounded. By Lemma C.2 (for the reward draws) and the strong law of large numbers Σ/n → r_p,
 and |r̂ − Σ/n| = κ|g − Σ/n|/(κ + n) → 0. ∎
@@ -237,13 +247,15 @@ and |r̂ − Σ/n| = κ|g − Σ/n|/(κ + n) → 0. ∎
 Fix estimates θ̂ = (ŝ, d̂, q̂, r̂) with ŝ, d̂, q̂ ∈ (0, 1). "The estimated world" is the engine with these numbers and
 the one-element lists R_p = [r̂_p].
 
-Call a key *valid* if it is the key of a state with the two properties of the proof of Lemma 1.1 (loads and numbers aboard
-are what the places say), in which every dead truck is at a location, no load exceeds its capacity and no ferry has more
-trucks aboard than its capacity. Every reachable state is valid, and the engine keeps validity: a truck dies before it
-moves, and LOAD, RESCUE and BOARD check the capacity. A step (before, action, after) is *sound* if `before` is valid,
-`action` is legal in its state, and `after` is the key of the state after a success of the action, before a new cycle
-starts; `goal` must tell whether it delivers the last package, and `lethal`, `tk`, `pkg` and `sail` must be as in the
-comment of `_Step`. If a step is sound, `after` is valid.
+Call a key *valid* if it describes a well-formed state with at least one remaining package, every ferry at one of its
+ports, correct loads and counts as in Lemma 1.1, every dead truck at a location and all capacities respected. Every
+reachable state is valid. A death precedes movement, LOAD, RESCUE and BOARD check capacity, and the last delivery
+immediately starts a new cycle.
+
+A step is *sound* if `before` is valid, the action is legal there and `lethal`, `tk`, `pkg`, `sail` and `goal` are
+as in `_Step`. On ordinary success `after` must be the resulting valid key. For a last delivery the successor is x₀.
+The graph ignores `after` in that case. Route construction records the empty-package intermediate key there and
+`adopt` may use None.
 
 **Lemma D.1 (all steps are sound).** Let k be a valid key. (a) If `plan(k, tgt, …)` returns steps, they are sound, the
 first starts in k, each other one starts where the one before it ended, and only the last can have goal = True. (b) For
@@ -273,8 +285,8 @@ a search. We check each macro against the engine; loads and the numbers aboard a
   package inside a truck is in the part of that truck, because no truck leaves its part.)
 - An UNLOAD at the destination delivers p. When all packages are delivered `steps` sets goal and stops.
 
-(b) The conditions in `moves` are those of the list in Theorem A.1 for live trucks, on the entries of the key; the
-condition for a SAIL is the one of the engine. `steps` changes `cur` as above.
+(b) Under A-ID the argument length check always passes. The conditions in `moves` are those of the list in Theorem A.1
+for live trucks, on the entries of the key. The condition for a SAIL is the one of the engine. `steps` changes `cur` as above.
 
 (c) Step lists come from five places. `_route` adds the result of `plan`. `_sweep` and `_routes` add results of `plan`
 one after the other: the next one is searched from `after` of the last step of the one before, which is valid, and only if
@@ -296,7 +308,8 @@ a node is replaced by the value of a RESET there (node 2).
 BOARD the node of the key in which only the alive entry of t is changed, which is the engine's death outcome, or node
 2 if there is no such node. In that case the edge is remembered in `dead` under this key, and `node` replaces the 2 as
 soon as the key becomes a node. The chances are (1−d̂)ŝ for the success, (1−d̂)(1−ŝ) for no change and d̂ for the death,
-with d̂ = 0 for actions without a death check, as in the engine. The expected reward is the chance of success times r̂_p for a delivery, plus G at the goal.
+with d̂ = 0 for actions without a death check, as in the engine. A delivery's expected immediate reward is its
+success probability times (r̂_p + G·[last package]).
 
 `_add_sails` adds all k(k−1) SAILs between the k ports of f for one state of the rest of the world. For the target b,
 `solve` uses (q̂ − z)·V(b) + z·Σ_{ports x} V(x) with z = (1−q̂)/(k−1), which equals q̂·V(b) + z·Σ_{x≠b} V(x). In the
@@ -327,11 +340,13 @@ cycle starts at x₀ with one step less, which is counted because the goal actio
 V = U(·, L) after each level. The states of a policy in 𝒢 that are no nodes are only deaths, valued as RESET.
 Finally 𝒢 is a subset of all policies, so its best value is at most V\*. ∎
 
-*Rounding.* q̂ − z is negative when q̂ < 1/k. Then the first term is negative, and the sum loses at most a few units of
-2⁻⁵³ relative to z·ΣV, which is harmless because the result q̂V(b) + zΣ_{x≠b}V(x) is at least (k−1)z·min V.
+*Rounding.* When q̂ < 1/k the term (q̂ − z)V(b) is negative and its addition to z·ΣV can suffer cancellation.
+The lower bound (k−1)z·min V can be zero. The algebra in D.2 proves equality in exact arithmetic only. In floating
+point the grouped sum in `solve` and the explicit sum in `best` can differ, especially for nearly tied actions.
 
-**Theorem D.4 (the solution that is played).** Let U be as in the proof of Theorem D.3, let b[p][·] be any bonus, and let
-m = max(0, h − DEPTH). Then for m ≤ L ≤ h the value rows[L][i] is the largest value, over the policies of 𝒢 started in
+**Theorem D.4 (the solution that is played).** Fix a graph, its estimates and a bonus table b for both `solve` and
+`best`. Let U be as in Theorem D.3 and m = max(0, h − DEPTH). For m ≤ L ≤ h and an ordinary node i (including 0),
+rows[L][i] is the largest value, over the policies of 𝒢 started in
 the state of node i with L steps left, of the expected value of
 
 (all rewards from now to the end of the run) + Σ b[p][ℓ−1],
@@ -349,8 +364,20 @@ The first loop stores rows[L] = U(·, L) for m ≤ L ≤ h. If all bonuses at th
 is needed. Otherwise the second loop starts from rows[m] and computes this recursion: `extra` adds the bonus with the
 chance of a success of each delivery, `reset` is start[L−5] or 0, and V[1] is set to start[L]. `best` evaluates the right
 side with the same numbers for the stored actions of i and returns one with the largest value, or None (a RESET) if no
-action is worth more than a RESET. (An action that was added to the graph after the solution is evaluated too. If it leads
-to a node that is newer than the solution, this node counts as a RESET, which is a policy of the new graph.) ∎
+action is worth more than a RESET. ∎
+
+**Why the solution matches the graph at play time.** `_solve` saves the graph object, node count and action count in
+`sol_for` alongside the solution. Within one graph, nodes and actions are only appended. An existing edge's death
+destination can change only when `node` creates the corresponding node, increasing the node count. A rebuild creates
+a different graph object. Thus matching signatures imply identical actions and successors. Flags such as `done`
+only affect the hopeful estimates for search. Compiling arrays for a hopeful solve cannot validate an old play solution.
+
+After search and improvement, and also when the time guard holds, `_choose` checks `_has_solution(L)` immediately
+before play. A mismatch or missing row L−1 forces a new solution. No graph change intervenes before `best`.
+The remaining horizon only decreases, so h ≥ L and the presence of row L−1 implies m < L. The estimates and bonus
+table are those stored in `sol`, and its hope dictionary is empty. A state outside the graph uses RESET as required
+by 𝒢. Search heuristics may consult an older solution while expanding or copying nodes. D.4 makes no optimality
+claim for those lookups.
 
 **Corollary D.5.** With b = 0, rows[L][i] = U(i, L), and playing `best` in every state for m < L ≤ h is optimal in 𝒢. So the
 bonus is the only reason for the second loop: it must count in the present cycle and not in all later ones.
@@ -381,11 +408,14 @@ next solution for the same estimates.
 V\*(x, L; r) − V\*(x, L; r′) ≤ L·Σ_p |r_p − r′_p|. The same holds for max_{π∈𝒢} and for the option table of
 `value_of_learning`.
 
-*Proof.* For a fixed policy that does not look at r, the expected reward is Σ_p r_p·N^π_p + G·(expected number of
-goals), where N^π_p ≥ 0 is the expected number of deliveries of p. This is linear and non-decreasing in r, with slopes at
-most L, since a step delivers at most one package. A maximum of such functions is convex and non-decreasing and has the
-same Lipschitz bound. The option table is V(L) = max(V(L−1), max_o [gain_o(r) + V(L − len_o)]), so it is the maximum,
-over the sequences of options that fit in L, of sums of the linear functions gain_o. Their slopes are at most 1 for each
+*Proof.* For fixed reliabilities and a fixed policy mapping (state, steps left) to an action, the distribution of
+deliveries and goals is independent of the reward means and samples. Its expected reward is
+Σ_p r_p·N^π_p + G·(expected number of goals), where N^π_p ≥ 0 is the expected number of deliveries of p. This is
+affine and non-decreasing in r, with slopes at most L, since a step delivers at most one package. For each r the
+Bellman equations attain the optimum with such a policy, also under the graph restriction. Their pointwise maximum is
+convex and non-decreasing with the same Lipschitz bound. With the option set fixed, the option table is
+V(L) = max(V(L−1), max_o [gain_o(r) + V(L − len_o)]). It maximizes, over the sequences of options that fit in L,
+sums of the affine functions gain_o. Their slopes are at most 1 for each
 delivery of an option, and an option has at least as many steps as deliveries. ∎
 
 **Theorem E.2 (learning cannot hurt, and how much it can help).** Let the reliabilities be known, and let r be random
@@ -394,7 +424,7 @@ the distribution and sees the delivered rewards. Then
 
 V\*(x, L; r̄) ≤ V^B(x, L) ≤ E[V\*(x, L; r)].
 
-*Proof.* A policy π that ignores the rewards it sees has the expected reward E[V^π(r)] = V^π(r̄), because V^π is linear in
+*Proof.* A policy π that ignores the rewards it sees has the expected reward E[V^π(r)] = V^π(r̄), because V^π is affine in
 r and π does not depend on r. The best such policy has V\*(r̄), and V^B is a maximum over more policies. For the upper
 bound: for each value of r, a controller that does not know r earns at most V\*(r) on average (it is one of the policies
 in the maximum, and randomness from the drawn rewards does not help when r is known, by the Bellman equations). Take the
@@ -423,7 +453,7 @@ the posterior mean after n deliveries would move at the next delivery by a norma
 σ²/((n+κ)(n+κ+1)): the posterior variance of the mean falls from σ²/(n+κ) to σ²/(n+κ+1), and the variance of the move is
 the difference. The lognormal shape instead of the normal one is a choice (rewards are positive).
 
-**Theorem E.5 (the price of the bonus).** Let J(π) be the expected reward of the rest of the run in the estimated world, π\* a
+**Theorem E.5 (the price of the bonus).** Assume b ≥ 0 as in E.3. Let J(π) be the expected reward of the rest of the run in the estimated world, π\* a
 policy of 𝒢 that maximizes J, and π̂ one that maximizes the value with the bonus of Theorem D.4. Then
 J(π̂) ≥ J(π\*) − Σ_p max_{ℓ≤L} b[p][ℓ].
 
@@ -478,8 +508,8 @@ the real world V^{π̂}_θ(x₀, L) ≥ max_{π∈𝒢} V^π_θ(x₀, L) − 2L(
 
 Together with Theorem C.3: with probability at least 1 − δ, if every truck and ferry has at least n checks of each
 kind, then ε_P ≤ 2(w/(w+n) + √(ln(2KH/δ)/(2n)) + 10⁻⁴), where w is the largest prior weight. The bound is a worst case and
-numerically weak for the horizons of the assignment (L ≤ 800). Its use is the direction: the loss vanishes as the
-estimates become exact, and only the numbers of trucks, ferries and packages that good routes use matter.
+numerically weak for the horizons of the assignment (L ≤ 800). For fixed L the loss bound vanishes as the estimates
+become exact. The maxima in this bound range over all the indicated parameters.
 
 ---
 
@@ -503,40 +533,51 @@ walks over the nodes that exist when it starts. It remains to look at the loops 
 - `_improve`: at most ROUNDS rounds of at most BATCH states. `_widen`: at most `count` nodes, each with finitely many legal
   actions. `find` in the constructor follows parents in a forest. ∎
 
-**G.2 Work that watches the clock.** Let T = 0.5H + 20 be the time limit and t the time used so far.
+**G.2 Work that watches the clock.** Let τ = 0.5H + 20 be the time limit and t the elapsed time since the constructor.
 
-- *The guard.* `_choose` starts with the test t > GUARD·T. If it holds, only `observe`, `key_of`, `best` and perhaps one
-  `_solve` run in this step.
-- *The schedule.* `_spare(L)` is the part of SAFETY·T that belongs to the steps played so far, minus t. `_improve` starts
-  a round only if this is positive and larger than the time of several solutions. `_search` starts a search only if it is
-  positive, except in a state that is new to the graph. `_solve` ignores small moves of the estimates when it is small.
-- *Deadlines.* Every search has a deadline and looks at the clock every 64 pops, so it can pass it by the time of 64 pops.
-  `_routes` and `_sweep` look at the clock before they extend a route further. What `_routes` does even when its time is
-  over is one short search for every single package, a few short searches for all packages together (0.05 s or less
-  each) and `link` (0.05 s). `_sweep` with width 1, which `_improve` and `_widen` use too, always finishes the chain it has
-  started: at most P(P+1)/2 further searches of one package, with a deadline of 0.02 s each.
+- *The guard.* After observing the previous action and computing the key, `_choose` checks t > GUARD·τ. Once the
+  guard holds it skips search and improvement. When a solution is needed, it refreshes the estimates from all
+  observations before solving. It can still reuse a matching solution while it covers the current horizon.
+- *The schedule.* `_spare(L)` allocates a share of SAFETY·τ to the steps played so far and deducts t. `_improve`
+  starts a round only if the remainder covers several solutions. Away from x₀, `_search` can start a search even
+  without spare time if the state is missing from the graph or has no outgoing action.
+- *Deadlines.* `search` checks its clock every 64 heap pops. Setup, reconstruction, minimum time allocations, fallback
+  attempts and work between checks can extend past the requested deadline. `_routes` can still call `_route` for
+  individual packages and for the full set, change costs, and run `link` after its deadline.
+- *Width-one sweeps.* Write p = |feas| ≤ P. Even after its deadline, a width-one sweep can extend both the cheapest
+  prefix and the one with the best reward rate in each bucket. Bucket 0 has one prefix. Bucket k ≥ 1 extends at
+  most two, each with p−k single-package choices. The total number of single-package `plan` calls in a sweep is
+  bounded by p + 2·Σ_{k=1}^{p−1}(p−k) = p². The preliminary ranking of nearby packages uses the same cached
+  `_route` requests, including cached failures. Each such plan has one component and one weight, so it can invoke
+  `search` at most twice including fallback. Pair extensions are separate and require a deadline check.
 
 **Lemma G.2.** From the first step at whose start the guard holds, the graph does not change, no route is searched, and
 `_solve` runs at most ⌈H/DEPTH⌉ times.
 
-*Proof.* The time used only grows, so the guard holds in all later steps, and then `_search` and `_improve`, the only
-callers of code that searches routes or changes the graph, are not called. `_solve` is called only if L − 1 is not a level
-of the stored solution. A solution computed with L steps left has the levels max(0, L − DEPTH) to L. So the next one is
-computed with L′ ≤ L − DEPTH steps left. ∎
+*Proof.* Elapsed time is monotone, so later calls also skip `_search` and `_improve`. The graph signature stays
+fixed. The first guarded solve may be needed because the solution is absent, stale or missing row L−1. A completed
+solve at L covers max(0, L−DEPTH) through L. Later observations do not invalidate this coverage, and `_estimates`
+leaves the graph unchanged. Another solve requires L′ ≤ L−DEPTH. Starting at L ≤ H gives the stated bound. ∎
 
-**G.3 Work that is not checked against the clock.** For N nodes, E stored actions and L levels:
+**G.3 Work without an internal deadline.** Let N count nodes, E stored actions, L levels, T trucks, F ferries,
+P packages, K distinct served ports, D risky edges selected by `_compile`, and M delivery prefixes in the option
+table. Counting scalar operations, the main terms are as follows.
 
-- the constructor's tables: O(n·(n + roads)) for the road distances;
-- `_travel` for each new estimate used in a search: O(n²·ports) in numpy, for at most T + 1 different trucks;
-- `solve`: O((L + DEPTH)·(N + E)), and `_compile` before it when the graph has changed: O((N + E)·log E). A round of
-  `_improve` begins only with E ≤ MAX_EDGES, and a graph that is larger, and at least twice as large as after the last rebuild, is
-  built anew at the next visit of x₀ with time to spare. This
-  is a rule and not a bound on E: states that are new to the graph can still add routes in between;
-- `value_of_learning`: O(L·options·packages);
-- `_visited` (at most 3000 nodes), `prune` and `adopt` (linear in the old graph);
-- the last 64 pops of a search, and the reconstruction of a route.
+- Road distances take O(n·(n + number of roads)). For each uncached cost pair, `_travel` costs
+  O(n²·(1 + K) + Σ_f |P_f|²). This includes the port closure since K ≤ n. Different live truck subsets can
+  produce different minimum cost pairs.
+- `_compile` sorts edges and groups outcomes in O(N + E·log(2 + E)) work. Constructing the before and after
+  feasibility arrays adds O(D·(T + F + P + T·P)) for key extraction and the truck-by-package masks.
+- The two Bellman passes take O((L + DEPTH)·(N + E)) after compilation and parameter setup. Hope weighting
+  also reads O(D·P) entries. MAX_EDGES limits when improvement starts. New routes can still take E past it.
+- `value_of_learning` builds M rows of 2T + F features, with at most P deliveries in each prefix. Evaluating
+  1 + 5P reward vectors over P packages takes O(M·P²) work. The table takes O(L·M·P) work. Including setup and
+  output, a bound is O(M·(T + F + P²) + L·P·(M + 1) + P²).
+- `_visited` processes at most 3000 distinct nodes, with heap operations and comparisons over outgoing actions
+  and ferry destinations. `prune` scores and sorts stored routes. `adopt` copies selected actions, potentially
+  building whole ferry groups. Route reconstruction and work between deadline checks also take time.
 
-This is polynomial and small, but no proof can turn it into seconds. Part I gives measured times.
+These estimates depend on the graph and routes actually built. They imply no machine-independent wall-clock bound.
 
 ---
 
@@ -556,19 +597,44 @@ These parts are heuristics. They change how much is earned, never whether an act
 4. **No bonus for reliabilities.** Learning about trucks and ferries is encouraged only by the prior mean, which is
    what an untried truck is compared with. There is no proof that every useful truck is
    tried: a good truck whose first few checks fail can be left alone for the rest of a run.
-5. **When to solve again.** The tolerances in `_solve` and the triggers in `_search` are choices. Between two solutions the
-   controller acts on slightly old estimates and bonuses. DEPTH only limits how far ahead bonuses count (Theorem D.4).
-6. **Regret.** Theorem F.2 is about one policy for fixed estimates. The real controller changes its estimates, graph and
+5. **When to solve again.** The tolerances in `_solve` and the triggers in `_search` are choices. Between solutions the
+   controller acts on the estimates and bonuses saved at the last solve. After the guard, observations still update
+   the counts and samples. Their effect on decisions can be delayed until the next solve, possibly beyond the run.
+6. **Search priorities.** `_visited` approximates retries by assuming the same action until the state changes.
+   For a sail to b among k ports, let z = (1−q̂)/(k−1). A drift to the present port repeats the trial. A change has
+   probability e = q̂ + (k−2)z = 1−z. Conditional on a change, b has weight q̂/e and each of the k−2 other new
+   ports has weight z/e. These sum to one before pruning. For a truck, e = d̂ + (1−d̂)ŝ, with d̂ set to zero on
+   safe actions. Both cases deduct the nearest integer to 1/e, the mean number of attempts. `_fringe` uses
+  the edge chosen at that estimated remaining horizon. The real policy can change after a retry and several
+   paths can reach one node. The search keeps one path and prunes small weights. D.3 and D.4 use the original
+   one-step probabilities and account for every failed attempt separately.
+7. **Regret.** Theorem F.2 is about one policy for fixed estimates. The real controller changes its estimates, graph and
    policy all the time. No regret bound is claimed for it.
 
 ---
 
 ## Part I. Numerical checks
 
-Evidence, not proof. All problems are random or hand-made (`gen.py`, `checks.py`, `stress.py`, `longrun.py`). The course's maps, checker and
-baselines were not used, so **nothing here says whether the baselines are reached**.
+These checks use synthetic problems. **The course checker and baselines were not run.**
 
-**On the final file.**
+**Checks after the correctness fixes.** On five small maps, enumeration reached 529 states. Comparing candidates
+with the engine gave matching legal sets across 20,162 state/action pairs. All 3,452 enumerated outcomes gave the
+expected updates to the counts and reward samples. An independent Bellman recursion built from engine outcomes
+checked 116,319 choices on partial and full graphs, including bonuses and horizons beyond DEPTH. Values and the
+chosen actions' expected returns agreed within 10⁻⁹.
+
+Focused checks included a forced solve after 200 failed loads, a goal with an integer total above 2⁵³, an enlarged
+graph compiled for a hopeful solve, and an 18-step traversal where a death branch appears with 15 steps left.
+For three ports with q̂ = 0.5, the two new ports received weights 2/3 and 1/3. With two ports and q̂ = 0.25,
+the search deducted four steps. A width-one sweep with two packages needed four single-package plans.
+The ID checks included positive and negative 18- and 19-digit IDs.
+
+Seven additional synthetic runs of 300 steps each used the engine with a simulated time guard after eight
+decisions. All seven completed without an illegal action or controller exception. Together they exercised all
+eight action types. These runs checked the guard's behavior, without measuring its wall-clock performance.
+
+**Earlier results reported for the original controller (1832567).** The following checks and timing measurements
+predate these changes. The original experiments used `gen.py`, `checks.py`, `stress.py` and `longrun.py`.
 
 | Check | What was compared | Result |
 |---|---|---|

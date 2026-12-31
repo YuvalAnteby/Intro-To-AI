@@ -1,5 +1,5 @@
 # Use of AI
-# Claude Opus 5.6 (Claude Code) wrote this controller.
+# Claude Opus 5.6 (Claude Code) wrote the original controller.
 #   - Designed and implemented the learning (counts and prior beliefs), the graph of world states with its exact
 #     finite-horizon solution, the value of learning, and the searches that extend the graph during the run.
 #   - Adapted the weighted A* route search from my Assignment 2 controller, which was itself written with the help
@@ -7,6 +7,8 @@
 #   - Wrote a separate proof of the properties the design relies on, and chose the constants below with local runs
 #     on random problems made for this purpose, not on the problems of the course.
 #   - Checked on random problems that only legal actions are chosen and that the time limit is kept.
+# OpenAI Codex reviewed the controller and proof, fixed the time guard, graph solution reuse, search priorities
+# and action ID checks, preserved integer reward subtraction, updated the proof and tested on synthetic problems.
 # No other online sources were used.
 
 """Hidden Island Logistics controller.
@@ -20,8 +22,8 @@ How it works:
      expected number of attempts, plus a penalty for the chance that a truck dies.
   3. Decisions (_Graph). The states and actions of all routes found so far form a graph. With the present estimates
      its best expected reward is computed exactly by backward induction over the steps left, including failures,
-     drifts, deaths, the goal and a RESET. The controller takes the best action of the graph, so it changes its mind
-     whenever the estimates or the state change. While time is left, the graph grows where the best policy is likely
+     drifts, deaths, the goal and a RESET. The controller takes the best action for the estimates and bonuses of
+     the latest solution of this graph. While time is left, the graph grows where the best policy is likely
      to go: after deaths and drifts, and by trying every legal action.
   4. Exploring (_Cycles). A delivery of a package whose reward is uncertain gets a bonus: the expected growth of the
      value of the remaining steps when one more reward of that package is known. It fades by itself as rewards are
@@ -33,6 +35,7 @@ How it works:
 
 import heapq
 import math
+import re
 import time
 from collections import deque
 
@@ -40,9 +43,12 @@ import numpy as np
 
 INF = float("inf")
 
+# Actions use canonical decimal integers. The engine accepts at most 18 digits per argument, excluding the sign.
+_OVERLONG_ARG = re.compile(r"[0-9]{19}")
+
 RESET_STEPS = 5       # steps of a RESET (the rules of the assignment)
 SAFETY = 0.20         # share of the time limit this controller plans to use
-GUARD = 0.60          # after this share of the time limit it only looks actions up
+GUARD = 0.60          # after this share, stop searching and refresh estimates when a new solution is needed
 
 # Prior beliefs (Beta distributions). They are general guesses, the same for every problem.
 PRIOR_S = (3.0, 1.0)     # success of a truck: mean 0.75, worth 4 observations
@@ -634,7 +640,7 @@ class _Belief:
 
     def __init__(self, game, m):
         self.m = m
-        self.G = float(game.goal_reward)
+        self.G = game.goal_reward   # subtract integer goal rewards before converting the sample to float
         self.s = [list(PRIOR_S) for _ in range(m.T)]    # the parameters of the Beta distributions
         self.d = [list(PRIOR_D) for _ in range(m.T)]
         self.q = [list(PRIOR_Q) for _ in range(m.F)]
@@ -745,6 +751,17 @@ class _Graph:
     def size(self):
         return len(self.edges) + len(self.sails)
 
+    def signature(self):
+        """Nodes and actions only grow. Rewiring a death always adds a node, and rebuilding creates a new graph."""
+        return self, len(self.keys), self.size()
+
+    def mark_done(self, key):
+        i = self.node(key)
+        if i not in self.done:
+            self.done.add(i)
+            if not self.out[i]:
+                self.arrays = None  # the hopeful solve now treats this outcome as a known dead end
+
     def node(self, key):
         i = self.index.get(key)
         if i is None:
@@ -761,6 +778,8 @@ class _Graph:
         """Add the actions of a route, with all their outcomes. Returns whether anything was new."""
         old = self.size()
         for st in steps:
+            if _OVERLONG_ARG.search(st.action):
+                break
             i = self.node(st.before)
             if st.sail is not None:
                 self._add_sails(st.before, st.sail[0], m)
@@ -808,7 +827,7 @@ class _Graph:
                 else:
                     self._add_sails(key, old.sails[-1 - e][3], m)
             if i in old.done:
-                self.done.add(self.node(key))
+                self.mark_done(key)
 
     def _add_sails(self, key, f, m):
         """Add every SAIL of ferry f between its ports, with the rest of the world as in key."""
@@ -816,6 +835,7 @@ class _Graph:
         rest = (key[:pos] + (-1,) + key[pos + 1:], f)
         if rest in self.groups:
             return
+        self.arrays = None
         g = self.groups[rest] = len(self.members)
         ports = m.fports[f]
         nodes = [self.node(key[:pos] + (port,) + key[pos + 1:]) for port in ports]
@@ -1009,7 +1029,7 @@ class _Cycles:
 
     def add(self, steps):
         k = tuple([x.action for x in steps])
-        if k in self.routes:
+        if k in self.routes or any(_OVERLONG_ARG.search(action) for action in k):
             return
         self.routes[k] = steps
         m = self.m
@@ -1031,7 +1051,7 @@ class _Cycles:
         """bonus[p][L]: how much the value of L further steps is expected to grow when one more reward of package p
         is seen. The estimate r of p moves to a random value with mean r and relative deviation change[p]; it is
         modelled by five points of a lognormal distribution with exactly this mean. The table is a maximum of
-        linear functions of r, so it is convex and the bonus is not negative."""
+        affine functions of r, so it is convex and the bonus is not negative."""
         m = self.m
         s, d, q, r, G = par
         P = m.P
@@ -1102,6 +1122,7 @@ class Controller:
             self.graph = _Graph(self.k0, m)
             self.cycles = _Cycles(m)
             self.sol = None         # the solution of the present cycle: values, start, estimates, bonus, no hopes
+            self.sol_for = None     # graph signature of that solution, independent of exploratory solves
             self.sol_change = None  # ... and the uncertainty of the rewards it was made with
             self.dream = None       # the same with HOPE, to guide the searches
             self.costs = None       # the action costs of the last route search
@@ -1167,7 +1188,7 @@ class Controller:
                         actions.add("LOAD{%d,%d}" % (p, t))
                     elif kind_p == "in" and not trucks[place][2] and trucks[place][0] == ("at", where):
                         actions.add("RESCUE{%d,%d,%d}" % (p, place, t))
-        return actions
+        return {action for action in actions if not _OVERLONG_ARG.search(action)}
 
     def _choose(self, state):
         L = self.game.get_steps_left()
@@ -1189,7 +1210,9 @@ class Controller:
         if not late:
             self._solve(L)
             self._improve(i, L)
-        elif self.sol is None or L - 1 not in self.sol[0]:
+        if not self._has_solution(L):
+            if late:
+                self._estimates()   # observations accumulated while reusing the previous solution
             self._solve(L, True)
         return g.best(i, L, self.sol)
 
@@ -1205,7 +1228,7 @@ class Controller:
     def _estimates(self):
         """The present estimates (s, d, q, r, G) and how much one more delivery may change those of the rewards."""
         r, self.change = self.belief.packages()
-        self.now = self.belief.reliabilities() + (r, self.belief.G)
+        self.now = self.belief.reliabilities() + (r, float(self.belief.G))
 
     @staticmethod
     def _differ(a, b):
@@ -1317,8 +1340,8 @@ class Controller:
                 self.graph.add(steps, m)
             for sol in (self.sol, self.dream):
                 if sol is not None and L in sol[0]:
-                    self.graph.adopt(old, [i for _, i in self._visited(old, 0, L, sol)], m)
-            self.sol = self.dream = None        # their node numbers are those of the old graph
+                    self.graph.adopt(old, [i for _, i, _, _ in self._visited(old, 0, L, sol)], m)
+            self.sol = self.sol_for = self.dream = None   # node numbers belong to the old graph
             self.kept = self.graph.size()
         feas = m.feasible(key)
         if not feas:
@@ -1402,17 +1425,21 @@ class Controller:
         m = self.m
         return sum(m.csail[x.sail[0]] if x.sail else m.cdrive[x.tk] if x.lethal else m.cact[x.tk] for x in steps)
 
+    def _has_solution(self, L):
+        return self.sol is not None and self.sol_for == self.graph.signature() and L - 1 in self.sol[0]
+
     def _solve(self, L, force=False):
         """Solve the graph again if it changed, if the estimates moved, or if the stored levels ran out. Small moves
         only count while there is time to spare."""
         g, now = self.graph, self.now
-        if not force and self.sol is not None and g.arrays is not None and L - 1 in self.sol[0]:
+        if not force and self._has_solution(L):
             tol = 0.01 if self._spare(L) > 20.0 * self.solve_time else 0.04
             if not self._moved(self.sol[2], now, tol) and self._differ(self.sol_change, self.change) < 0.1:
                 return
         t = time.perf_counter()
         bonus = LEARN * self.cycles.value_of_learning(L, now, self.change)
         self.sol, self.sol_change = g.solve(now, L, bonus) + (now, bonus, {}), self.change
+        self.sol_for = g.signature()
         self.solve_time = time.perf_counter() - t
 
     def _moved(self, a, b, tol):
@@ -1425,12 +1452,10 @@ class Controller:
         g, m, sol = self.graph, self.m, self.dream
         d, s = sol[2][1], sol[2][0]
         out = []
-        for reach, i in self._visited(g, i0, L0, sol):
-            if i in self.odd and i not in g.done:
+        for reach, i, e, odd in self._visited(g, i0, L0, sol):
+            if odd and i not in g.done:
                 out.append((reach, g.keys[i]))
-            a = g.best(i, L0, sol)
-            e = g.out[i][a] if a is not None else -1
-            if e >= 0 and g.edges[e][2] == 2 and g.edges[e][4]:
+            if e is not None and e >= 0 and g.edges[e][2] == 2 and g.edges[e][4]:
                 t = g.edges[e][3]
                 p = reach * d[t] / (d[t] + (1.0 - d[t]) * s[t])
                 if p >= REACH:
@@ -1446,7 +1471,7 @@ class Controller:
         m, g = self.m, self.graph
         perf = time.perf_counter
         done = 0
-        for _, i in self._visited(g, i0, L0, self.sol):
+        for _, i, _, _ in self._visited(g, i0, L0, self.sol):
             if done >= count or perf() > t_end:
                 break
             if i in g.wide or i in (1, 2):
@@ -1471,35 +1496,35 @@ class Controller:
         return done
 
     def _visited(self, g, i0, L0, sol):
-        """The nodes of the graph g that the policy of a solution visits from node i0, with (roughly) the chance to
-        reach them, likeliest first. self.odd is the set of those reached by a death or a drift."""
+        """Return (path weight, node, chosen edge or None, reached by death or drift), likeliest first.
+        Use the estimated steps left at each node. Approximate retries by their mean duration and keep one
+        path per node, so the weights guide search and need not equal the probability of ever visiting a node."""
         s, d, q, _, _ = sol[2]
         heap = [(-1.0, 0, i0, L0, False)]
         seen, out, count = set(), [], 0
-        self.odd = set()
         while heap and len(seen) < 3000:
             reach, _, i, L, odd = heapq.heappop(heap)
             if i in seen or L <= RESET_STEPS or L - 1 not in sol[0]:
                 continue
             seen.add(i)
-            out.append((-reach, i))
-            if odd:
-                self.odd.add(i)
             a = g.best(i, L, sol)
-            if a is None:
+            e = g.out[i][a] if a is not None else None
+            out.append((-reach, i, e, odd))
+            if e is None:
                 continue
-            e = g.out[i][a]
             if e >= 0:
                 _, j, dead, t, lethal, _, _ = g.edges[e]
                 de = d[t] if lethal else 0.0
                 ends = de + (1.0 - de) * s[t]
                 after = [(j, 1.0 - de / ends, False), (dead, de / ends, True)]
-                low = L - int(1.0 / ends + 0.5)
             else:
                 _, j, grp, f = g.sails[-1 - e]
                 ports = g.members[grp]
-                after = [(x, 1.0 if x == j else (1.0 - q[f]) / (len(ports) - 1), x != j) for x in ports if x != i]
-                low = L - 1
+                drift = (1.0 - q[f]) / (len(ports) - 1)
+                # A drift back to the current port retries the sail. Condition on the first change of port.
+                ends = q[f] + (len(ports) - 2) * drift
+                after = [(x, (q[f] if x == j else drift) / ends, x != j) for x in ports if x != i]
+            low = L - int(1.0 / ends + 0.5)
             for j, p, odd in after:
                 if j not in (1, 2) and -reach * p >= REACH:
                     count += 1
@@ -1510,11 +1535,11 @@ class Controller:
         """The hopeful solution, which guides the searches."""
         g = self.graph
         old = self.dream
-        if old is None or self.dream_for != (g, g.size(), len(g.done)) or L not in old[0] \
+        if old is None or self.dream_for != (g.signature(), len(g.done)) or L - 1 not in old[0] \
                 or self._moved(old[2], self.now, 0.04):
             g.hopes = {}
             self.dream = g.solve(self.now, L, self.sol[3], HOPE) + (self.now, self.sol[3], g.hopes)
-            self.dream_for = (g, g.size(), len(g.done))
+            self.dream_for = (g.signature(), len(g.done))
 
     def _improve(self, i, L):
         """Search routes from the likeliest unplanned states of the hopeful policy, while time is left, and then
@@ -1534,7 +1559,7 @@ class Controller:
             for _, key in todo[:BATCH]:
                 if self._spare(L) < 0.05 + 4.0 * self.solve_time:
                     break
-                g.done.add(g.node(key))
+                g.mark_done(key)
                 feas = m.feasible(key)
                 if feas:
                     self._sweep(key, feas, 1, perf() + 0.1)

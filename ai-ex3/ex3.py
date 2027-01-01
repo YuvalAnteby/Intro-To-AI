@@ -9,6 +9,7 @@
 #   - Checked on random problems that only legal actions are chosen and that the time limit is kept.
 # OpenAI Codex reviewed the controller and proof, fixed the time guard, graph solution reuse, search priorities
 # and action ID checks, preserved integer reward subtraction, updated the proof and tested on synthetic problems.
+# It also profiled synthetic runs and implemented and tested the early exploration rule for unsampled packages.
 # No other online sources were used.
 
 """Hidden Island Logistics controller.
@@ -25,9 +26,9 @@ How it works:
      drifts, deaths, the goal and a RESET. The controller takes the best action for the estimates and bonuses of
      the latest solution of this graph. While time is left, the graph grows where the best policy is likely
      to go: after deaths and drifts, and by trying every legal action.
-  4. Exploring (_Cycles). A delivery of a package whose reward is uncertain gets a bonus: the expected growth of the
-     value of the remaining steps when one more reward of that package is known. It fades by itself as rewards are
-     seen and as the run comes to its end. The reliabilities get no bonus; they are learned from every action.
+  4. Exploring. _Cycles estimates how much one more reward sample would help future decisions. If the controller
+     starts repeating deliveries while other packages are still unsampled, it gives those first samples a minimum
+     bonus early in the run. The bonus only pays on delivery. Reliabilities are learned from the actions taken.
   5. Safety. Every returned action is checked against the legal actions of the state. If it is not legal, or anything
      fails, RESET (always legal) is returned. The searches have deadlines and share SAFETY of the time limit over the
      steps of the run, and after GUARD of it nothing new is searched.
@@ -1428,6 +1429,29 @@ class Controller:
     def _has_solution(self, L):
         return self.sol is not None and self.sol_for == self.graph.signature() and L - 1 in self.sol[0]
 
+    def _delivery_bonus(self, L):
+        """Keep early failures from making a first reward sample look worthless once deliveries start repeating."""
+        bonus = self.cycles.value_of_learning(L, self.now, self.change)
+        rewards = self.belief.rewards
+        if 2 * L <= self.H or all(rewards) or not any(len(x) >= 2 for x in rewards):
+            return bonus
+
+        # Use LOAD, one move, UNLOAD and a manual RESET as a time scale for exploration.
+        # Fade to zero at mid-run, indexed by steps left *after* the delivery.
+        left = np.arange(L + 1)
+        early = np.maximum(0.0, 2.0 * left / self.H - 1.0)
+        weight = np.sqrt(2.0 * np.log1p(left / (RESET_STEPS + 3)) * early)
+        best_seen = max(sum(x) / len(x) for x in rewards if x)
+        reference = max(best_seen, self.now[4] / self.m.P)
+        for p, samples in enumerate(rewards):
+            if not samples:
+                mean = self.now[3][p]
+                # Reduce the incentive when a known delivery or the goal already pays much more.
+                discount = mean / max(mean, reference)
+                floor = mean * self.change[p] * discount * weight
+                np.maximum(bonus[p], floor, out=bonus[p])
+        return bonus
+
     def _solve(self, L, force=False):
         """Solve the graph again if it changed, if the estimates moved, or if the stored levels ran out. Small moves
         only count while there is time to spare."""
@@ -1437,7 +1461,7 @@ class Controller:
             if not self._moved(self.sol[2], now, tol) and self._differ(self.sol_change, self.change) < 0.1:
                 return
         t = time.perf_counter()
-        bonus = LEARN * self.cycles.value_of_learning(L, now, self.change)
+        bonus = LEARN * self._delivery_bonus(L)
         self.sol, self.sol_change = g.solve(now, L, bonus) + (now, bonus, {}), self.change
         self.sol_for = g.signature()
         self.solve_time = time.perf_counter() - t

@@ -25,7 +25,7 @@ proofs. Part H lists what is **not** proved. Part I lists numerical checks, whic
 | P3 | More routes in the graph never lower the value of P2, and a graph with every legal action has the true optimum of the estimated world. | **Proved** in exact arithmetic (A-FP) | Cor. D.6 |
 | P4 | The controller maximizes expected remaining reward plus the present cycle's bonuses within the stored depth, for the graph and estimates of the solution used for play. | **Proved** in exact arithmetic for normal execution on a matching graph | Thm D.4 |
 | V1 | Not knowing the rewards can only be improved by learning: the value of learning is never negative, and is at most E[V\*(r)] − V\*(E r). | **Proved** | Thm E.2 |
-| V2 | The learning bonus is never negative, and tends to 0 as a package is delivered more often (each time it is computed; see H.5 for when). | **Proved** | Lemmas E.3, E.4 |
+| V2 | The delivery bonus is nonnegative. For a fixed number of remaining steps it tends to 0 as observations of the package accumulate, at each fresh solve. | **Proved** | Lemmas E.3, E.4 and the first-sample rule |
 | V3 | In one cycle, following the bonus costs at most the sum over the packages of their largest bonus, measured by the present estimates. Later cycles can cost this again, with the bonus of that time. | **Proved** for one cycle | Thm E.5 |
 | R1 | If the estimates are close to the truth, the best graph policy for the estimates is in the real world at most 2L(ε_R + ε_P·B) worse than the best graph policy for the truth. | **Proved** for a policy computed once and then followed | Thm F.2 |
 | R2 | The whole adaptive run is near-optimal, or its exploration is optimal. | **Not proved**, and not claimed | Part H |
@@ -441,7 +441,7 @@ values with the positive weights WEIGHTS (sum 1) and E[Z] = 1. Hence it is ≥ 0
 
 *Proof.* z is divided by Σ WEIGHTS·z, so E[Z] = 1. V is convex in r_p by Lemma E.1; use Jensen's inequality. ∎
 
-**Lemma E.4 (the bonus fades).** The bonus of p with L steps left is at most L·r̂_p·E|Z − 1|, and E|Z − 1| → 0 as the
+**Lemma E.4 (the option-table bonus fades).** The bonus from `value_of_learning` for p with L steps left is at most L·r̂_p·E|Z − 1|, and E|Z − 1| → 0 as the
 number n of deliveries of p grows.
 
 *Proof.* The first part is the Lipschitz bound of Lemma E.1. For the second, change[p]² = inner/((n+κ)(n+κ+1)) → 0 because
@@ -453,7 +453,30 @@ the posterior mean after n deliveries would move at the next delivery by a norma
 σ²/((n+κ)(n+κ+1)): the posterior variance of the mean falls from σ²/(n+κ) to σ²/(n+κ+1), and the variance of the move is
 the difference. The lognormal shape instead of the normal one is a choice (rewards are positive).
 
-**Theorem E.5 (the price of the bonus).** Assume b ≥ 0 as in E.3. Let J(π) be the expected reward of the rest of the run in the estimated world, π\* a
+**First-sample rule in `_delivery_bonus`.** If a truck dies before delivering a package, we learn about its
+reliability but still have no sample of that package's reward. Lower estimated reliability can depress the
+option-table bonus enough to stop exploration. Repeated deliveries of another package can then continue
+for the rest of the run.
+
+At a fresh solve, let n_p be the sample count of p, and j the steps remaining **after** a possible delivery.
+Use a floor only if n_p = 0 and some package has at least two samples. Let A be the larger of G/P and the
+largest observed package sample mean, and let c = RESET_STEPS + 3. The three actions represent a load, one
+move and an unload on a short trip followed by a manual reset. This is a time scale for the heuristic.
+
+F_p(j) = r̂_p · change[p] · (r̂_p / max(r̂_p, A)) · √(2 ln(1 + j/c) · max(0, 2j/H − 1)).
+
+In all other cases set F_p(j) = 0. The controller takes the maximum of the option-table bonus and F_p(j),
+then applies the nonnegative multiplier LEARN. This avoids counting the two estimates of exploration value
+twice. A large observed mean or a large goal payment per package can reduce the floor. The formula uses only
+public data and observations within this run.
+
+Every factor is nonnegative. The floor is zero when j ≤ H/2, and for p it vanishes at the first recomputation
+after a sample of p. For fixed j the full bonus therefore has the same limit as in E.4. The floor affects only
+the current-cycle delivery bonus in D.4. It leaves the reward estimates, transition probabilities and the
+unbonused values `start` in D.3 unchanged for a fixed graph. As with the other bonuses, a cached solution uses
+the counts at the time it was computed.
+
+**Theorem E.5 (the price of the bonus).** Assume b ≥ 0 as above. Let J(π) be the expected reward of the rest of the run in the estimated world, π\* a
 policy of 𝒢 that maximizes J, and π̂ one that maximizes the value with the bonus of Theorem D.4. Then
 J(π̂) ≥ J(π\*) − Σ_p max_{ℓ≤L} b[p][ℓ].
 
@@ -572,7 +595,8 @@ table. Counting scalar operations, the main terms are as follows.
   also reads O(D·P) entries. MAX_EDGES limits when improvement starts. New routes can still take E past it.
 - `value_of_learning` builds M rows of 2T + F features, with at most P deliveries in each prefix. Evaluating
   1 + 5P reward vectors over P packages takes O(M·P²) work. The table takes O(L·M·P) work. Including setup and
-  output, a bound is O(M·(T + F + P²) + L·P·(M + 1) + P²).
+  output, a bound is O(M·(T + F + P²) + L·P·(M + 1) + P²). Applying the first-sample rule adds at most
+  O(H + P·(L + 1)) work per solve, since at most H delivery samples can have been recorded.
 - `_visited` processes at most 3000 distinct nodes, with heap operations and comparisons over outgoing actions
   and ferry destinations. `prune` scores and sorts stored routes. `adopt` copies selected actions, potentially
   building whole ferry groups. Route reconstruction and work between deadline checks also take time.
@@ -592,8 +616,9 @@ These parts are heuristics. They change how much is earned, never whether an act
    routes need not be the cheapest, and the graph can miss the best policy. Theorem D.3 gives the best policy *in the graph*.
    The death penalties KAPPA and CAREFUL, the beam search `_sweep`, the hopeful values (HOPE) that decide from which
    deaths routes are searched, and the limits REACH, BATCH, ROUNDS and MAX_EDGES are choices.
-3. **The bonus.** It treats one package at a time, uses the option table (expected lengths, no rescue) in place of the
-   real world, and looks one delivery ahead. That several bonuses may be added is not proved.
+3. **The bonus.** The option table uses expected lengths, omits rescue and looks ahead one observation per package.
+   The first-sample floor, the repeat trigger and the midpoint cutoff are heuristic choices. The floor can spend
+   steps investigating low-value packages. Neither it nor the sum of the bonuses has a guaranteed payoff.
 4. **No bonus for reliabilities.** Learning about trucks and ferries is encouraged only by the prior mean, which is
    what an untried truck is compared with. There is no proof that every useful truck is
    tried: a good truck whose first few checks fail can be left alone for the rest of a run.
@@ -605,7 +630,7 @@ These parts are heuristics. They change how much is earned, never whether an act
    probability e = q̂ + (k−2)z = 1−z. Conditional on a change, b has weight q̂/e and each of the k−2 other new
    ports has weight z/e. These sum to one before pruning. For a truck, e = d̂ + (1−d̂)ŝ, with d̂ set to zero on
    safe actions. Both cases deduct the nearest integer to 1/e, the mean number of attempts. `_fringe` uses
-  the edge chosen at that estimated remaining horizon. The real policy can change after a retry and several
+   the edge chosen at that estimated remaining horizon. The real policy can change after a retry and several
    paths can reach one node. The search keeps one path and prunes small weights. D.3 and D.4 use the original
    one-step probabilities and account for every failed attempt separately.
 7. **Regret.** Theorem F.2 is about one policy for fixed estimates. The real controller changes its estimates, graph and
@@ -615,7 +640,23 @@ These parts are heuristics. They change how much is earned, never whether an act
 
 ## Part I. Numerical checks
 
-These checks use synthetic problems. **The course checker and baselines were not run.**
+The checks below use synthetic problems. They give no guarantee about course baselines or unseen seeds.
+
+**First-sample experiment.** In 12 paired synthetic runs, two trucks could serve two short trips and a
+more valuable distant delivery. Road length and reliability varied, with horizons from 300 to 800.
+Each pair used the same problem and seed with the previous controller (`a7d9b5e`) and the new rule, with
+normal search settings. The distant package was sampled in 8 of 12 runs before and 12 of 12 after.
+Mean total reward rose from 620.25 to 749.25. Six scores improved, five stayed equal and one dropped from
+599 to 591. These problems deliberately test missed discoveries. The size of the improvement depends on the
+problem distribution.
+
+In 12 additional pairs with mixed routes and normal search settings, one score improved and 11 stayed
+equal. In 64 further pairs with optional search disabled after initialization, eight improved, 52 stayed
+equal and four fell. These shorter 350-step runs test the exploration tradeoff with a smaller graph.
+
+Eight focused tests checked the repeat trigger, the packages affected, the cutoff for odd and even horizons,
+preservation of larger bonuses, removal after the first sample, the discount, isolation between runs and
+agreement with the original rule late in a run.
 
 **Checks after the correctness fixes.** On five small maps, enumeration reached 529 states. Comparing candidates
 with the engine gave matching legal sets across 20,162 state/action pairs. All 3,452 enumerated outcomes gave the
